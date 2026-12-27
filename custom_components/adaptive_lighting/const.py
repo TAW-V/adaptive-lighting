@@ -186,7 +186,7 @@ DOCS[CONF_SLEEP_MODE_SCENE] = (
     "turns on (delayed by `sleep_transition` seconds, cancelled if sleep mode "
     "turns off again during that delay), and (2) if `transition_until_sleep` is "
     "enabled, when the after-sunset transition begins and whenever a light turns "
-    "on during it (not on every interval, so manual changes are preserved), "
+    "on during it (not on every interval; manually set lights are skipped), "
     "instead of gradually easing the lights toward the sleep values. While "
     "active, Adaptive Lighting stops adapting the lights and lets the "
     "scene/script control them. It never turns on lights that are off: a scene "
