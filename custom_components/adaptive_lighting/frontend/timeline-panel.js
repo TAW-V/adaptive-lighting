@@ -23,11 +23,13 @@ const EVENTS = {
   setting: "Sun drops below a height",
 };
 const SHAPES = {
+  adaptive: "Like Adaptive Lighting",
   linear: "Straight",
   smooth: "Smooth",
   ease_in: "Starts slowly",
   ease_out: "Ends slowly",
   ease_in_out: "Starts and ends slowly",
+  fast_start: "Starts fast, ends smoothly",
 };
 const LISTS = { brightness: "Brightness", color: "Temperature", scenes: "Scene" };
 const TRACKS = {
@@ -36,6 +38,8 @@ const TRACKS = {
 };
 // While dragging, the chart is calculated at most once in this time.
 const CALCULATE_MS = 150;
+// A point that goes on from the previous one gets a value when it differs this much.
+const DIFFERENT = { brightness: 3, color: 75 };
 const LAST = 1439;
 const PLAY_SECONDS = 60;
 
@@ -150,6 +154,8 @@ line.tick { stroke:var(--secondary-text-color); stroke-dasharray:2 3; stroke-opa
   background:var(--secondary-background-color); }
 .chip button { min-height:28px; padding:2px 10px; }
 .name { font-weight:500; }
+.handle.out { opacity:.4; }
+svg text.out { opacity:.55; }
 svg text.name { fill:var(--primary-text-color); paint-order:stroke; stroke:var(--card-background-color); stroke-width:3px; }
 .form { border-top:3px solid var(--primary-color); }
 .form input.name { font-size:16px; min-width:0; width:100px; }
@@ -536,7 +542,7 @@ class LightTimelines extends HTMLElement {
     const all = [this._group, ...this._matches().filter((m) => this._together.has(`${m.entry}/${m.id}`))];
     for (const item of all) {
       const day = this._evaluated[item.entry]?.points[item.list].find((p) => p.id === item.id);
-      change(this._find(item), day);
+      change(this._find(item), day, item);
     }
     this._render();
   }
@@ -547,12 +553,17 @@ class LightTimelines extends HTMLElement {
     return list === "scenes" ? this._sceneName(k.entity_id) : this._timeText(k.anchor);
   }
 
+  /** The number of a value; null for a color. */
+  _number(value) {
+    return typeof value === "object" ? (value?.kelvin ?? null) : value;
+  }
+
   /** The time of a point in words. */
   _timeText(a) {
     if (a.type === "clock") return clock(a.minute);
     const offset = Math.round(a.offset) ? ` ${signed(a.offset)}` : "";
     if (a.type === "sun") return `${EVENTS[a.event]}${offset}`;
-    return a.type === "halfway" ? "Halfway" : `After another point${offset}`;
+    return a.type === "between" ? "Between two points" : `After another point${offset}`;
   }
 
   _profileView() {
@@ -592,6 +603,7 @@ class LightTimelines extends HTMLElement {
           <button data-act="add" data-list="brightness">Brightness point</button>
           <button data-act="add" data-list="color">Temperature point</button>
           <button data-act="add" data-list="scenes">Scene</button></div>
+        <div class="row" data-left-out></div>
         <div data-problem></div>
         <div class="row" data-status="${esc(this._entry)}"></div>
       </div>
@@ -630,8 +642,7 @@ class LightTimelines extends HTMLElement {
     const day = this._dayOf(list, id);
     const scene = list === "scenes";
     const more = scene ? this._limits("anchor", k.anchor) + (k.end ? this._limits("end", k.end) : "") : `
-      ${this._limits("anchor", k.anchor)}
-      ${this._levelRow(list, k)}`;
+      ${this._limits("anchor", k.anchor)}`;
     return `<div class="card form" data-list="${list}">
       <div class="row"><span class="dot ${list}"></span>
         <input type="text" class="grow name" data-f="name" aria-label="Name" maxlength="64" placeholder="${esc(this._nameOf({ ...k, name: "" }, list))}" value="${esc(k.name)}">
@@ -644,15 +655,10 @@ class LightTimelines extends HTMLElement {
           ? `<div class="setting"><span class="label">Scene</span><select class="grow" data-f="scene" aria-label="Scene or script">${this._sceneOptions(k.entity_id)}</select></div>
              <div class="setting"><span class="label">Fades in during</span><div class="fields"><span class="keep"><input type="number" min="0" max="100" step="1" data-f="transition" aria-label="Transition in minutes" value="${round1(k.transition)}"> min</span></div></div>
              <div class="setting"><span class="label">Ends, based on</span><div class="fields">${this._based("end", k.end, list)}</div></div>`
-          : `<div class="setting"><span class="label">${list === "color" ? "Color" : "Brightness"}</span><div class="fields">${this._control("all", LISTS[list], k.value, list)}</div></div>
+          : `<div class="setting"><span class="label">${list === "color" ? "Color" : "Brightness"}</span><div class="fields">${this._valueRow(list, k, day)}</div></div>
              ${this._ownValues(list, k)}
              <div class="setting"><span class="label">Line to this point</span><div class="fields">
                <select data-f="shape" aria-label="Shape of the line">${options(SHAPES, k.line.shape)}</select>
-               <select data-f="whole" aria-label="Where the line starts">${options(
-                 { whole: "from the previous point", part: "takes" },
-                 k.line.minutes === null ? "whole" : "part",
-               )}</select>
-               ${k.line.minutes === null ? "" : `<span class="keep"><input type="number" min="0" max="1440" step="1" data-f="minutes" aria-label="Minutes" value="${round1(k.line.minutes)}"> min</span>`}
              </div></div>`
       }
       <details data-open="more" ${this._opened.more ? "open" : ""}><summary>More</summary>${more}
@@ -668,7 +674,7 @@ class LightTimelines extends HTMLElement {
       ${field === "end" ? entry(["next", "The next point"]) : ""}
       ${[["clock", "Clock time"], ["sunrise", "Sunrise"], ["sunset", "Sunset"], ["point", "Another point"]].map(entry).join("")}
       <optgroup label="Other">${[
-        ...(list === "scenes" ? [] : [["halfway", "Halfway two points"]]),
+        ...(list === "scenes" ? [] : [["between", !a || a.type !== "between" || a.percent === 50 ? "Halfway between two points" : "Between two points"]]),
         ...["noon", "midnight", "dawn", "dusk", "rising", "setting"].map((e) => [e, EVENTS[e]]),
       ].map(entry).join("")}</optgroup></select>`;
     if (!a) return select;
@@ -684,13 +690,15 @@ class LightTimelines extends HTMLElement {
       extra = `<select data-f="${field}:target" aria-label="Which point">${this._targets(list)
         .map((t) => `<option value="${esc(`${t.list}/${t.id}`)}" ${t.list === a.track && t.id === a.id ? "selected" : ""}>${esc(t.label)}</option>`)
         .join("")}</select>`;
-    } else if (a.type === "halfway") {
+    } else if (a.type === "between") {
       const choice = (index) =>
         `<select data-f="${field}:half${index}" aria-label="Point ${index + 1}">${this._currentTimeline[list]
           .filter((k) => k.id !== this._active.id && !this._dependsOn(k.anchor, list, this._active.id, list))
           .map((k) => `<option value="${esc(k.id)}" ${k.id === a.points[index] ? "selected" : ""}>${esc(this._nameOf(k, list))}</option>`)
           .join("")}</select>`;
-      extra = `<span class="keep">${choice(0)} and ${choice(1)}</span>`;
+      extra = `<span class="keep"><input type="number" min="0" max="100" step="1" data-f="${field}:percent" aria-label="Percentage of the way" value="${round1(a.percent)}"> % of the way</span>
+        <span class="keep">from ${choice(0)} to ${choice(1)}</span>`;
+      if (!offset) return `${select}${extra}`;
     } else if (a.event === "rising" || a.event === "setting") {
       extra = `<span class="keep"><input type="number" min="-18" max="60" step="1" data-f="${field}:elevation" aria-label="Height of the sun" value="${a.elevation}">°</span>`;
     }
@@ -701,7 +709,10 @@ class LightTimelines extends HTMLElement {
   _timeInfo(k, list, day) {
     if (!day) return "";
     const today = `<b>${clock(day.minute)}</b> ${this._date === this._today ? "today" : "on this day"}`;
-    if (day.held === "order") return `${today}: it can’t be before the previous point`;
+    if (day.left_out) {
+      const next = this._currentTimeline[list].find((item) => item.id === day.left_out);
+      return `Left out ${this._date === this._today ? "today" : "on this day"}: it would be at <b>${clock(day.minute)}</b>, and “${esc(next ? this._nameOf(next, list) : "")}” comes first`;
+    }
     if (day.held) {
       const limit = day.held === "earliest" ? "not earlier than" : "not later than";
       return `${today}, because of “${limit} ${clock(k.anchor[day.held])}”. Without it: ${clock(day.natural)}`;
@@ -723,18 +734,22 @@ class LightTimelines extends HTMLElement {
       }`;
   }
 
-  /** Earlier points whose value the line can start from. */
-  _levelRow(list, k) {
+  /** The point before one, which can be the last one of the day before. */
+  _previous(list, k) {
     const items = this._currentTimeline[list];
-    const earlier = items.slice(0, Math.max(0, items.indexOf(k) - 1));
-    if (!earlier.length) return "";
-    const previous = items[items.indexOf(k) - 1];
-    const used = k.line.from;
-    return `<div class="setting"><span class="label">Line comes from</span><div class="fields">
-      <select data-f="from" aria-label="Line comes from"><option value="">${esc(this._nameOf(previous, list))} (previous)</option>${earlier
-        .map((e) => `<option value="${esc(e.id)}" ${e.id === used ? "selected" : ""}>${esc(this._nameOf(e, list))}</option>`)
-        .join("")}</select>
-      ${used ? `<span class="muted">The lights stay at ${esc(this._nameOf(previous, list))} until this line gets there.</span>` : ""}</div></div>`;
+    return items.length > 1 ? items.at(items.indexOf(k) - 1) : null;
+  }
+
+  /** The value of a point: its own, or going on from the point before it. */
+  _valueRow(list, k, day) {
+    const previous = this._previous(list, k);
+    const own = k.value !== null;
+    const shown = day && this._number(day.value);
+    const choice = previous
+      ? `<select data-f="own" aria-label="Which value">${options({ own: "Own value", same: `Goes on from “${this._nameOf(previous, list)}”` }, own ? "own" : "same")}</select>`
+      : "";
+    if (own) return choice + this._control("all", LISTS[list], k.value, list);
+    return `${choice}<span class="muted" data-shown>${shown === null || shown === undefined ? "" : `${Math.round(shown)} ${TRACKS[list].unit}`}</span>`;
   }
 
   _control(key, name, value, list) {
@@ -839,22 +854,23 @@ class LightTimelines extends HTMLElement {
       if (!targets.length) return this._toast("There is no other point yet.");
       const near = targets.reduce((a, b) => (Math.abs(b.minute - minute) < Math.abs(a.minute - minute) ? b : a));
       anchor = { type: "point", track: near.list, id: near.id, offset: Math.round(minute - near.minute), ...limits };
-    } else if (kind === "halfway") {
+    } else if (kind === "between") {
       const items = this._currentTimeline[list].filter((o) => o.id !== id && !this._dependsOn(o.anchor, list, id, list));
       if (items.length < 2) return this._toast("This needs two other points.");
       const next = items.findIndex((o) => (this._dayOf(list, o.id)?.minute ?? 0) > minute);
       const second = Math.max(1, next < 0 ? items.length - 1 : next);
       const points = [items[second - 1].id, items[second].id];
-      const [a, b] = points.map((p) => this._dayOf(list, p)?.minute ?? 720);
-      anchor = { type: "halfway", points, offset: Math.round(minute - (a + b) / 2), ...limits };
+      anchor = { type: "between", points, percent: 50, offset: 0, ...limits };
     } else {
       const event = day?.sun[kind];
       const offset = event === undefined ? 0 : clamp(Math.round(minute - event), -1080, 1080);
       anchor = { type: "sun", event: kind, elevation: kind === "rising" || kind === "setting" ? 5 : 0, follow: 100, offset, ...limits };
     }
     this._remember();
+    if (field === "anchor" && list !== "scenes") this._plain(list, id);
     k[field] = anchor;
     this._sides = {};
+    if (field === "anchor" && kind === "between") this._sorting = this._active;
     this._render();
     return undefined;
   }
@@ -865,6 +881,14 @@ class LightTimelines extends HTMLElement {
     if (a.type === "clock") {
       a.minute = ((minute % 1440) + 1440) % 1440;
       return;
+    }
+    if (a.type === "between" && !day.held && day.between) {
+      const [from, to] = day.between;
+      const percent = Math.round(((minute - a.offset - from) / (to - from)) * 1000) / 10;
+      if (to > from && percent >= 0 && percent <= 100) {
+        a.percent = percent;
+        return;
+      }
     }
     // A limit that holds the point moves along, so that a point always moves.
     if (day.held === "earliest") {
@@ -884,16 +908,27 @@ class LightTimelines extends HTMLElement {
     }
   }
 
+  /** Move a point, or one of the moments of a scene. */
+  _movePoint(k, { list, field, start, day }, minute) {
+    if (field === "full") {
+      k.transition = clamp(Math.round(minute - start), 0, 100);
+      return;
+    }
+    if (list !== "scenes") this._plain(list, k.id);
+    this._moveTo(k[field], day, minute);
+  }
+
   /** How far a point can go on the shown day, and what is there. */
   _room(list, id, point) {
     const now = point.minute;
+    if (point.field === "full") return { low: point.start, high: point.start + 100 };
     const room = { low: Math.min(0, now), high: Math.max(LAST, now) };
     if (list === "scenes") return room;
     const timeline = this._currentTimeline[list];
     // What is based on this point moves along.
     const items = this._evaluated[this._entry].points[list]
       .map((p) => ({ ...p, k: timeline.find((k) => k.id === p.id) }))
-      .filter((p) => p.id === id || (p.k && !this._dependsOn(p.k.anchor, list, id, list)));
+      .filter((p) => p.id === id || (p.k && !p.left_out && !this._dependsOn(p.k.anchor, list, id, list)));
     const index = items.findIndex((p) => p.id === id);
     const before = items[index - 1];
     const after = items[index + 1];
@@ -902,12 +937,41 @@ class LightTimelines extends HTMLElement {
     return room;
   }
 
+  /** Adaptive Lighting's own line only fits between its own moments. When the time of
+   * a point changes, the lines next to it, and next to what is based on it, get the
+   * plain shape that looks most like it. */
+  _plain(list, id) {
+    const day = this._evaluated[this._entry];
+    for (const track of Object.keys(TRACKS)) {
+      const items = this._currentTimeline[track];
+      const shown = (k) => day?.points[track].find((p) => p.id === k.id)?.value;
+      const moved = (k) => (track === list && k.id === id) || this._dependsOn(k.anchor, track, id, list);
+      items.forEach((k, i) => {
+        const previous = items.at(i - 1);
+        if (k.line.shape !== "adaptive" || !(moved(k) || moved(previous))) return;
+        k.line.shape = k.line.plain;
+        // Where that line was not level, its start needs a value of its own.
+        const [value, before] = [shown(k), previous.value ?? shown(previous)];
+        if (k.value !== null || value === undefined || before === undefined) return;
+        const [a, b] = [this._number(value), this._number(before)];
+        if (a === null || b === null ? !same(value, before) : Math.abs(a - b) > DIFFERENT[track]) k.value = clone(value);
+      });
+    }
+  }
+
+  /** The same for a point of another room. */
+  _plainIn({ entry, timeline, list, id }) {
+    const shown = [this._entry, this._timeline];
+    [this._entry, this._timeline] = [entry, timeline];
+    this._plain(list, id);
+    [this._entry, this._timeline] = shown;
+  }
+
   /** Points based on a point that goes away keep their time of today. */
   _release(list, id) {
     const timeline = this._currentTimeline;
     for (const [l, items] of Object.entries({ brightness: timeline.brightness, color: timeline.color, scenes: timeline.scenes })) {
       for (const k of items) {
-        if (l === list && k.line?.from === id) k.line.from = null;
         for (const field of ["anchor", "end"]) {
           const a = k[field];
           if (!a || !this._dependsOn({ ...a }, l, id, list)) continue;
@@ -986,7 +1050,6 @@ class LightTimelines extends HTMLElement {
   }
 
   /** The day of a room in one bar, for the whole house. */
-  /** The day of a room in one bar, for the whole house. */
   _strip(entryId, day, timeline, width) {
     const height = 40;
     const x = (minute) => 8 + (clamp(minute, 0, 1440) / 1440) * (width - 16);
@@ -1007,9 +1070,9 @@ class LightTimelines extends HTMLElement {
     const now = this._nowMinute();
     if (now !== null) out.push(`<line class="now" x1="${x(now)}" x2="${x(now)}" y1="2" y2="38"/>`);
     for (const list of Object.keys(LISTS)) {
-      for (const { id, minute } of day.points[list]) {
+      for (const { id, minute, left_out: leftOut } of day.points[list]) {
         const k = timeline[list].find((item) => item.id === id);
-        if (!k) continue;
+        if (!k || leftOut) continue;
         const cy = { brightness: 11, color: 29, scenes: 20 }[list];
         const at = this._sampleAt(samples, minute + 1);
         const fill = css(at.scene && list === "scenes" ? at.scene_rgb : at.rgb);
@@ -1036,13 +1099,13 @@ class LightTimelines extends HTMLElement {
     const top = 44;
     const second = top + tall + 40;
     const lane = second + tall + 34;
-    const laneHeight = 34;
+    const laneHeight = 44;
     const height = lane + laneHeight + 26;
     const { samples } = day;
     const highest = Math.max(
       6500,
       ...samples.map((s) => s.kelvin ?? 0),
-      ...timeline.color.map((k) => k.value.kelvin ?? 0),
+      ...timeline.color.map((k) => k.value?.kelvin ?? 0),
     );
     const scale = (this._scale = {
       left,
@@ -1107,11 +1170,18 @@ class LightTimelines extends HTMLElement {
     }
     out.push(`<text class="title" x="${left}" y="${lane - 8}">Scenes</text>
       <rect x="${left}" y="${lane}" width="${width - left - right}" height="${laneHeight}" rx="6" fill="var(--secondary-background-color)"/>`);
+    // How long each scene fades in, from its start or from the evening before.
+    const fades = day.points.scenes.flatMap(({ id, minute }) => {
+      const k = timeline.scenes.find((item) => item.id === id);
+      return k ? [{ x1: x(minute), x2: x(minute + k.transition) }] : [];
+    });
     for (const { scene, rgb, x1, x2 } of areas) {
       const name = this._sceneName(scene);
-      out.push(`<rect x="${x1}" y="${lane}" width="${x2 - x1}" height="${laneHeight}" rx="6" fill="${css(rgb)}" fill-opacity=".45"/>`);
-      if (x2 - x1 > name.length * 6.5 + 34) {
-        out.push(`<text x="${(x1 + x2) / 2}" y="${lane + 21}" text-anchor="middle" style="fill:var(--primary-text-color)">${esc(name)}</text>`);
+      const full = Math.min(x2, Math.max(x1, ...fades.filter((f) => Math.abs(f.x1 - x1) < 2).map((f) => f.x2)));
+      const bottom = lane + laneHeight;
+      out.push(`<polygon data-wedge points="${x1},${bottom} ${full},${lane} ${x2},${lane} ${x2},${bottom}" fill="${css(rgb)}" fill-opacity=".55"/>`);
+      if (x2 - x1 > name.length * 6.5 + 50) {
+        out.push(`<text x="${(x1 + x2) / 2}" y="${lane + 27}" text-anchor="middle" style="fill:var(--primary-text-color)">${esc(name)}</text>`);
       }
     }
     for (let hour = 0; hour <= 24; hour += step) {
@@ -1143,16 +1213,21 @@ class LightTimelines extends HTMLElement {
         const { minute } = at;
         const base = { list, id: k.id, field: "anchor", minute, start: minute, value: null, name: this._nameOf(k, list) };
         if (list === "scenes") {
-          points.push({ ...base, day: at, rgb: this._sampleAt(day.samples, minute + 1).scene_rgb });
+          const { scene_rgb: rgb } = this._sampleAt(day.samples, minute + 1);
+          points.push({ ...base, day: at, rgb });
+          if (minute + k.transition <= 1440) {
+            points.push({ ...base, day: at, rgb, field: "full", minute: minute + k.transition, name: `${base.name} fully on` });
+          }
           // The end that belongs to the next day is shown at its time of the day.
           if (k.end && at.end_on) points.push({ ...base, day: at.end_on, field: "end", minute: at.end_on.minute, name: `End of ${base.name}` });
           continue;
         }
-        const value = k.lights[this._light] ?? k.value;
+        if (at.left_out && !this._isActive({ list, id: k.id })) continue;
+        const value = k.lights[this._light] ?? k.value ?? at.value;
         points.push({
           ...base,
           day: at,
-          start: at.start,
+          out: Boolean(at.left_out),
           value: list === "brightness" ? value : (value.kelvin ?? null),
           rgb: value.rgb ?? (list === "color" ? this._white(day, value.kelvin) : null),
         });
@@ -1171,7 +1246,7 @@ class LightTimelines extends HTMLElement {
   }
 
   _key({ list, id, field = "anchor" }) {
-    return `${list}/${id}/${field === "end" ? "end" : ""}`;
+    return `${list}/${id}/${field === "anchor" ? "" : field}`;
   }
 
   _isActive({ list, id }) {
@@ -1185,11 +1260,12 @@ class LightTimelines extends HTMLElement {
   }
 
   /** Where a point is in the chart. */
-  _place({ list, minute, value }) {
+  _place({ list, minute, value, field }) {
     const { left, right, width } = this._scale;
     const pane = this._scale[list];
     const x = left + (clamp(minute, 0, 1440) / 1440) * (width - left - right);
-    if (list === "scenes") return [x, (pane.top + pane.bottom) / 2];
+    // The end of the fade is at the top of its slope, apart from the start.
+    if (list === "scenes") return [x, field === "full" ? pane.top : pane.bottom - 14];
     return [x, value === null ? pane.top + 14 : this._y(list, value)];
   }
 
@@ -1202,16 +1278,21 @@ class LightTimelines extends HTMLElement {
     const key = esc(this._key(p));
     const selected = this._isActive(p);
     const scene = p.list === "scenes";
-    const pane = this._scale[p.list];
-    const text = [p.name, clock(p.minute), this._valueText(p)].filter(Boolean).join(", ");
+    const full = p.field === "full";
+    const text = [p.name, clock(p.minute), this._valueText(p), p.out && "left out on this day"].filter(Boolean).join(", ");
     const arrow = (turn) => `<path class="arrow" transform="rotate(${turn})" d="M15,-5l7,5l-7,5z"/>`;
-    const x = this._place({ ...p, minute: p.start })[0];
-    return `${selected && !scene && cx - x > 1 ? `<rect data-fade="${key}" x="${x}" y="${pane.bottom + 2}" width="${cx - x}" height="4" rx="2" fill="var(--primary-color)"/>` : ""}
-      <g class="handle h ${scene ? "" : "v"} ${selected ? "selected" : ""}" tabindex="0" role="button" aria-label="${esc(text)}" aria-pressed="${selected}"
+    let shape = `<circle r="9" fill="${p.rgb ? css(p.rgb) : "#ffd27a"}" style="stroke:#555"/>`;
+    if (full) shape = `<circle r="6" fill="${css(p.rgb)}" style="stroke:#555"/>`;
+    else if (scene) {
+      const half = p.field === "end" ? 4 : 9;
+      shape = `<rect class="knob" x="${-half}" y="-11" width="${2 * half}" height="22" rx="3" fill="${css(p.rgb)}" style="stroke:#555"/>`;
+    }
+    return `
+      <g class="handle h ${scene ? "" : "v"} ${selected ? "selected" : ""} ${p.out ? "out" : ""}" tabindex="0" role="button" aria-label="${esc(text)}" aria-pressed="${selected}"
         data-h="${key}" data-list="${p.list}" data-id="${esc(p.id)}" transform="translate(${cx},${cy})">
-        <title>${esc(text)}</title><circle r="20" fill="transparent" style="stroke:none"/>
-        ${selected ? `<circle class="ring" r="13"/>${arrow(0)}${arrow(180)}${scene || p.value === null ? "" : arrow(90) + arrow(270)}` : ""}
-        ${scene ? `<rect class="knob" x="${p.field === "end" ? -4 : -9}" y="-11" width="${p.field === "end" ? 8 : 18}" height="22" rx="3" fill="${css(p.rgb)}" style="stroke:#555"/>` : `<circle r="9" fill="${p.rgb ? css(p.rgb) : "#ffd27a"}" style="stroke:#555"/>`}</g>`;
+        <title>${esc(text)}</title><circle r="${full ? 11 : 20}" fill="transparent" style="stroke:none"/>
+        ${selected && !full ? `<circle class="ring" r="13"/>${arrow(0)}${arrow(180)}${scene || p.value === null ? "" : arrow(90) + arrow(270)}` : ""}
+        ${shape}</g>`;
   }
 
   /** The names of the points next to them, as far as there is room. */
@@ -1233,7 +1314,7 @@ class LightTimelines extends HTMLElement {
           const box = [x - half, y - 10, x + half, y + 3];
           if (y > this._scale[p.list].bottom - 2 || !free(box)) continue;
           taken.push(box);
-          return `<text class="name" data-n="${esc(this._key(p))}" x="${x}" y="${y}" text-anchor="middle">${esc(text)}</text>`;
+          return `<text class="name ${p.out ? "out" : ""}" data-n="${esc(this._key(p))}" x="${x}" y="${y}" text-anchor="middle">${esc(text)}</text>`;
         }
         return "";
       })
@@ -1248,7 +1329,6 @@ class LightTimelines extends HTMLElement {
     const key = CSS.escape(drag.key);
     const [cx, cy] = this._place(drag);
     svg.querySelector(`[data-h="${key}"]`)?.setAttribute("transform", `translate(${cx},${cy})`);
-    svg.querySelector(`[data-fade="${key}"]`)?.remove();
     svg.querySelector(`[data-n="${key}"]`)?.remove();
     let bubble = svg.querySelector(".bubble");
     if (drag.dropped) {
@@ -1276,12 +1356,30 @@ class LightTimelines extends HTMLElement {
     else k.value = stored;
   }
 
+  /** The points that another one comes before on this day. */
+  _leftOut() {
+    const day = this._evaluated[this._entry];
+    const items = Object.keys(TRACKS).flatMap((list) =>
+      (day?.points[list] || [])
+        .filter((p) => p.left_out)
+        .map((p) => ({ list, k: this._currentTimeline[list].find((k) => k.id === p.id) }))
+        .filter(({ k }) => k),
+    );
+    if (!items.length) return "";
+    const buttons = items.map(
+      ({ list, k }) => `<button class="${this._isActive({ list, id: k.id }) ? "on" : ""}" data-act="select" data-list="${list}" data-id="${esc(k.id)}">${LISTS[list]}: ${esc(this._nameOf(k, list))}</button>`,
+    );
+    return `<span class="muted">Not used ${this._date === this._today ? "today" : "on this day"}</span>${buttons.join("")}`;
+  }
+
   /** The texts that depend on the calculation. */
   _drawTimes() {
     const root = this.shadowRoot;
     const k = this._currentItem;
     const time = root.querySelector("[data-time]");
     if (time && k) time.innerHTML = this._timeInfo(k, this._active.list, this._dayOf(this._active.list, k.id));
+    const unused = root.querySelector("[data-left-out]");
+    if (unused) unused.innerHTML = this._leftOut();
     const problem = root.querySelector("[data-problem]");
     if (problem) problem.innerHTML = this._problem ? `<p class="warn">${esc(this._problem)}</p>` : "";
   }
@@ -1303,15 +1401,8 @@ class LightTimelines extends HTMLElement {
     const items = this._currentTimeline?.[list];
     const own = day.points[list].find((p) => p.id === id);
     if (list === "scenes" || !own || !items) return false;
-    // Without its neighbours, but with its limits.
-    const { anchor } = items.find((k) => k.id === id);
-    let at = own.natural;
-    if (anchor.earliest != null) at = Math.max(at, anchor.earliest);
-    if (anchor.latest != null) at = Math.min(at, anchor.latest);
     const others = day.points[list].filter((p) => p.id !== id);
-    // What another point would be without being held by this one.
-    const time = (p) => (p.held === "order" ? p.natural : p.minute);
-    const before = others.filter((p) => time(p) <= at).map((p) => p.id);
+    const before = others.filter((p) => p.minute <= own.minute).map((p) => p.id);
     const sorted = [
       ...before.map((i) => items.find((k) => k.id === i)),
       items.find((k) => k.id === id),
@@ -1319,17 +1410,16 @@ class LightTimelines extends HTMLElement {
     ].filter(Boolean);
     if (sorted.length !== items.length || same(sorted, items)) return false;
     this._currentTimeline[list] = sorted;
-    this._checkLines(list);
+    this._plain(list, id);
     return true;
   }
 
-  /** A line starts from an earlier point, or else from the previous one. */
-  _checkLines(list) {
-    const items = this._currentTimeline[list];
-    items.forEach((k, i) => {
-      const from = items.findIndex((o) => o.id === k.line?.from);
-      if (k.line && (from < 0 || from >= i - 1)) k.line.from = null;
-    });
+  /** Without this point, another one still needs a value of its own. */
+  _ownValue(list, id) {
+    const others = this._currentTimeline[list].filter((k) => k.id !== id);
+    if (others.some((k) => k.value !== null)) return;
+    const k = this._currentTimeline[list].find((item) => item.id === id);
+    others[0].value = clone(k.value ?? this._dayOf(list, id).value);
   }
 
   _firstScene() {
@@ -1360,10 +1450,12 @@ class LightTimelines extends HTMLElement {
       this._remember();
       const now = this._sampleAt(day.samples, at);
       const value = list === "brightness" ? Math.round(now.brightness) : now.kelvin ? { kelvin: now.kelvin } : { rgb: now.rgb };
-      const point = { ...k, value, lights: {}, line: { shape: "linear", minutes: null, from: null } };
-      const index = day.points[list].filter((p) => p.minute <= at).length;
-      items.splice(index, 0, point);
-      this._checkLines(list);
+      const next = day.points[list].findIndex((p) => p.minute > at && !p.left_out);
+      const index = next < 0 ? items.length : next;
+      // The line stays what it was, until the point is moved.
+      const line = clone(items[index % items.length].line);
+      if (line.shape !== "adaptive") line.shape = "linear";
+      items.splice(index, 0, { ...k, value, lights: {}, line });
     }
     this._select(list, k.id);
     this._render();
@@ -1425,11 +1517,10 @@ class LightTimelines extends HTMLElement {
 
   async _import(entryId) {
     try {
-      const { profile, differences } = await this._hass.callWS({ type: `${API}import`, entry_id: entryId });
+      const { profile } = await this._hass.callWS({ type: `${API}import`, entry_id: entryId });
       this._remember();
       this._drafts[entryId] = profile;
       this._open(entryId);
-      if (differences.length) this._toast(`The points do nearly the same as the settings. Not exactly the same: ${differences.join(", ")}.`);
     } catch (err) {
       this._toast(err.message);
     }
@@ -1605,6 +1696,10 @@ class LightTimelines extends HTMLElement {
       "add-timeline": () => this._addTimeline(),
       "delete-timeline": () => this._deleteTimeline(),
       day: () => this._toggleDay(Number(data.day)),
+      select: () => {
+        this._select(data.list, data.id);
+        this._render();
+      },
       show: () => this._toggleShow(),
       play: () => this._togglePlay(),
       add: () => {
@@ -1625,7 +1720,9 @@ class LightTimelines extends HTMLElement {
         const { list, id } = this._active;
         const k = this._currentItem;
         const items = this._currentTimeline[list];
+        if (list !== "scenes") this._plain(list, id);
         const copy = { ...clone(k), id: newId() };
+        if (copy.line) copy.line = { shape: "linear", plain: "linear" };
         const { anchor } = copy;
         if (anchor.type === "clock") anchor.minute = clamp(anchor.minute + 30, 0, LAST);
         else {
@@ -1646,14 +1743,18 @@ class LightTimelines extends HTMLElement {
           return;
         }
         this._remember();
+        if (list !== "scenes") {
+          this._plain(list, id);
+          this._ownValue(list, id);
+        }
         this._release(list, id);
         timeline[list] = timeline[list].filter((item) => item.id !== id);
-        this._checkLines(list);
         this._active = null;
         this._render();
       },
       "no-limit": () => {
         this._remember();
+        if (data.field === "anchor" && this._active.list !== "scenes") this._plain(this._active.list, this._active.id);
         this._currentItem[data.field][data.key] = null;
         this._sorting = this._active;
         this._render();
@@ -1677,14 +1778,20 @@ class LightTimelines extends HTMLElement {
           })
           .catch((err) => this._toast(err.message));
       },
-      shift: () => this._changeTogether((k, day) => day && this._moveTo(k.anchor, day, day.minute + by)),
+      shift: () =>
+        this._changeTogether((k, day, item) => {
+          if (!day) return;
+          if (k.line) this._plainIn(item);
+          this._moveTo(k.anchor, day, day.minute + by);
+        }),
       dim: () =>
-        this._changeTogether((k) => {
-          k.value = clamp(k.value + by, 1, 100);
+        this._changeTogether((k, day) => {
+          k.value = clamp((k.value ?? day.value) + by, 1, 100);
           for (const id of Object.keys(k.lights)) k.lights[id] = clamp(k.lights[id] + by, 1, 100);
         }),
       warm: () =>
-        this._changeTogether((k) => {
+        this._changeTogether((k, day) => {
+          k.value ??= clone(day.value);
           for (const color of [k.value, ...Object.values(k.lights)]) {
             if (color.kelvin) color.kelvin = clamp(color.kelvin + by, 1000, 10000);
           }
@@ -1711,7 +1818,7 @@ class LightTimelines extends HTMLElement {
       if (!done) return;
       this._remember();
       const k = this._currentItem;
-      if (target.checked) k.lights[target.dataset.own] = clone(k.value);
+      if (target.checked) k.lights[target.dataset.own] = clone(k.value ?? this._dayOf(this._active.list, k.id).value);
       else delete k.lights[target.dataset.own];
       this._render();
       return;
@@ -1788,6 +1895,7 @@ class LightTimelines extends HTMLElement {
         return;
       }
       this._remember();
+      if (name === "anchor" && list !== "scenes") this._plain(list, k.id);
       this._setTime(name, k[name], key, target.value);
       if (name === "anchor") this._sorting = this._active;
       this._render();
@@ -1801,14 +1909,15 @@ class LightTimelines extends HTMLElement {
       transition: () => (k.transition = clamp(number || 0, 0, 100)),
       auto_on: () => (k.auto_on = target.checked),
       shape: () => (k.line.shape = target.value),
-      whole: () => {
-        const day = this._dayOf(list, k.id);
-        // What it takes today is where to begin.
-        const now = day ? Math.round(day.minute - day.start) : 60;
-        k.line.minutes = target.value === "whole" ? null : clamp(now, 1, 120);
+      own: () => {
+        if (target.value === "own") {
+          k.value = clone(this._dayOf(list, k.id)?.value ?? this._previous(list, k).value);
+        } else if (this._currentTimeline[list].some((o) => o !== k && o.value !== null)) {
+          k.value = null;
+        } else {
+          this._toast("At least one point needs its own value.");
+        }
       },
-      minutes: () => (k.line.minutes = clamp(number || 0, 0, 1440)),
-      from: () => (k.line.from = target.value || null),
     };
     fields[field]?.();
     this._render();
@@ -1827,6 +1936,8 @@ class LightTimelines extends HTMLElement {
     } else if (key === "target") {
       const [track, ...id] = text.split("/");
       Object.assign(a, { track, id: id.join("/") });
+    } else if (key === "percent") {
+      a.percent = clamp(number || 0, 0, 100);
     } else if (key === "half0" || key === "half1") {
       const index = Number(key.slice(-1));
       if (a.points[1 - index] === text) a.points.reverse();
@@ -1848,8 +1959,16 @@ class LightTimelines extends HTMLElement {
   }
 
   _pointerDown(event) {
-    const handle = event.target.closest?.(".handle");
+    let handle = event.target.closest?.(".handle");
     if (!handle || event.button) return;
+    // Points can be close together: take the one that is nearest to the pointer.
+    const distance = (h) => {
+      const box = h.lastElementChild.getBoundingClientRect();
+      return Math.hypot(box.x + box.width / 2 - event.clientX, box.y + box.height / 2 - event.clientY);
+    };
+    for (const other of handle.parentElement.querySelectorAll(".handle")) {
+      if (distance(other) < distance(handle)) handle = other;
+    }
     const { list, id } = handle.dataset;
     if (!this._entry) {
       const { entry } = handle.dataset;
@@ -1869,7 +1988,7 @@ class LightTimelines extends HTMLElement {
     const begin = { x: event.clientX, y: event.clientY, active: !touch || wasSelected };
     const pane = this._scale[list];
     const perMinute = (this._scale.width - this._scale.left - this._scale.right) / 1440;
-    const vertical = point.value !== null;
+    const vertical = point.value !== null && list !== "scenes";
     const perUnit = vertical && (pane.bottom - pane.top) / (pane.high - pane.low);
     const track = TRACKS[list];
     const before = clone(this._currentTimeline[list].find((item) => item.id === id));
@@ -1905,7 +2024,7 @@ class LightTimelines extends HTMLElement {
         if (!axes.x && Math.abs(dx) > far) axes = { ...axes, x: true, fromX: Math.sign(dx) * far };
         if (!axes.y && Math.abs(dy) > far) axes = { ...axes, y: true, fromY: Math.sign(dy) * far };
       }
-      const fine = last.shift ? 1 : 5;
+      const fine = last.shift || point.field === "full" ? 1 : 5;
       let { minute, value } = point;
       let hint = "";
       if (axes.x) {
@@ -1921,7 +2040,7 @@ class LightTimelines extends HTMLElement {
       // Start again from how it was, so that nothing adds up.
       const current = this._currentTimeline[list].find((item) => item.id === id);
       Object.assign(current, clone(before));
-      if (axes.x) this._moveTo(current[point.field], point.day, minute);
+      if (axes.x) this._movePoint(current, point, minute);
       if (axes.y) this._setShownValue(current, list, value);
       Object.assign(drag, { minute, value, hint });
       this._placeDrag();
@@ -1941,7 +2060,7 @@ class LightTimelines extends HTMLElement {
         axes = { x: sideways, y: !sideways, fromX: 0, fromY: 0 };
         this._remember();
         this._select(list, id);
-        this._drag = { key, list, minute: point.minute, value: point.value };
+        this._drag = { key, list, field: point.field, minute: point.minute, value: point.value };
         this._drawChart(this._entry);
       }
       last = { x: e.clientX, y: e.clientY, shift: e.shiftKey };
@@ -1963,7 +2082,7 @@ class LightTimelines extends HTMLElement {
       if (svg.previousElementSibling) svg.remove();
       if (this._drag && axes) {
         const moved = !same(before, this._currentTimeline[list].find((item) => item.id === id));
-        if (!moved) kept.undo.pop();
+        if (!moved) this._drafts = kept.drafts = JSON.parse(kept.undo.pop());
         // It stays where it was dropped until the chart is calculated.
         this._drag = moved ? { ...this._drag, dropped: true } : null;
         this._render();
@@ -2009,7 +2128,7 @@ class LightTimelines extends HTMLElement {
     const point = this._pointOf(key);
     if (!point || (y && point.value === null) || this._busy[this._entry]) return;
     const room = this._room(list, id, point);
-    const minute = clamp(Math.round(point.minute) + x * (event.shiftKey ? 1 : 5), room.low, room.high);
+    const minute = clamp(Math.round(point.minute) + x * (event.shiftKey || point.field === "full" ? 1 : 5), room.low, room.high);
     if (x && minute === Math.round(point.minute)) {
       const stop = x < 0 ? room.before : room.after;
       if (stop) this._toast(`Can’t pass “${stop}”.`);
@@ -2019,7 +2138,7 @@ class LightTimelines extends HTMLElement {
     this._remember(`keys:${key}`);
     const k = this._currentItem;
     if (x) {
-      this._moveTo(k[point.field], point.day, minute);
+      this._movePoint(k, point, minute);
     } else {
       const track = TRACKS[list];
       this._setShownValue(k, list, clamp(Math.round(point.value + y * (event.shiftKey ? track.step : track.key)), track.low, track.high));

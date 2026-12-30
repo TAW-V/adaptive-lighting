@@ -1,6 +1,7 @@
 """Tests for the timeline engine and its validation."""
 
 import datetime
+from copy import deepcopy
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -33,9 +34,9 @@ def after(track, point_id, offset=0):
     return {"type": "point", "track": track, "id": point_id, "offset": offset}
 
 
-def point(point_id, anchor, value, minutes=None, shape="linear", **kwargs):
-    """Get a point; by default its line comes from the previous point."""
-    line = {"shape": shape, "minutes": minutes, "from": kwargs.pop("origin", None)}
+def point(point_id, anchor, value=None, shape="linear", **kwargs):
+    """Get a point; without a value, it goes on from the previous one."""
+    line = {"shape": shape}
     return {"id": point_id, "anchor": anchor, "value": value, "line": line, **kwargs}
 
 
@@ -68,8 +69,14 @@ def profile(*timelines, selection="Automatic"):
     return PROFILE_SCHEMA({"selection": selection, "timelines": list(timelines)})
 
 
-def engine(*timelines, selection="Automatic", sun_times=SUN):
-    return TimelineEngine(profile(*timelines, selection=selection), sun_times)
+def usual(track, now):
+    """What Adaptive Lighting does in these tests: a line of 24 hours."""
+    share = (now % 86400) / 86400
+    return 100 - 50 * share if track == "brightness" else 5000 - 2000 * share
+
+
+def engine(*timelines, selection="Automatic", adaptive=usual):
+    return TimelineEngine(profile(*timelines, selection=selection), SUN, adaptive)
 
 
 def at(hour, minute=0, date=MONDAY):
@@ -87,8 +94,9 @@ def level(subject, *moment, light=None):
 def minutes(subject, track, date=MONDAY):
     """Get the time of each point on a day."""
     return {
-        line.point["id"]: subject.minute(date, line.at)
-        for line in subject.day(track, date)
+        stop.point["id"]: subject.minute(date, stop.at)
+        for stop in subject.day(track, date)
+        if stop.overtaken_by is None
     }
 
 
@@ -111,64 +119,87 @@ def test_line_from_the_previous_point():
     assert level(subject, 0, 0, TUESDAY) == pytest.approx(100 - 80 * 12 / 20)
 
 
-def test_line_of_some_minutes():
-    subject = engine(
-        timeline([point("a", clock(480), 20, 0), point("b", clock(720), 100, 30)]),
-    )
+def test_a_change_starts_at_a_point():
+    """The start has no value of its own: it goes on from the previous point."""
+    points = [
+        point("a", clock(480), 20),
+        point("starts", clock(690)),
+        point("b", clock(720), 100),
+        point("back", clock(1200)),
+    ]
+    subject = engine(timeline(points))
     assert level(subject, 11, 29) == 20
     assert level(subject, 11, 45) == pytest.approx(60)
     assert level(subject, 12, 1) == 100
+    assert level(subject, 19) == 100
     assert subject.next_boundary(at(11)) == at(11, 30)
     assert subject.next_boundary(at(11, 40)) == at(12)
+    # Each start has the changed value, unless it has its own.
+    points[0]["value"] = 40
+    assert level(engine(timeline(points)), 11) == 40
+    points[1]["value"] = 70
+    assert level(engine(timeline(points)), 11, 29) == pytest.approx(70, abs=0.3)
 
 
-def test_line_is_not_longer_than_the_gap():
-    subject = engine(
-        timeline([point("a", clock(600), 20, 0), point("b", clock(610), 100, 60)]),
-    )
-    assert 20 < level(subject, 10, 5) < 100
-    assert level(subject, 10, 0) == pytest.approx(20)
-
-
-def test_smooth_line_has_tails():
-    """Like the tanh mode: 5 % to go at both ends of its minutes."""
-    subject = engine(
-        timeline(
-            [
-                point("a", clock(480), 100, 60, "smooth"),
-                point("b", clock(1200), 0 + 1, 60, "smooth"),
-            ],
-        ),
-    )
-    assert level(subject, 19) == pytest.approx(95, abs=0.2)
-    assert level(subject, 19, 30) == pytest.approx(50.5, abs=0.2)
-    assert level(subject, 20) == pytest.approx(6, abs=0.2)
-    assert level(subject, 22) == pytest.approx(1, abs=0.1)
-
-
-def test_line_past_a_step():
-    """The lights stay at the step until the line passes its level."""
+def test_a_light_goes_on_with_its_own_value():
     points = [
-        point("day", clock(480), 100, 0),
-        point("evening", clock(960), 50, 30),
-        point("night", clock(1260), 0 + 10, 60, origin="day"),
+        point("a", clock(480), 20, lights={"light.one": 60}),
+        point("starts", clock(690)),
+        point("b", clock(720), 100),
     ]
     subject = engine(timeline(points))
-    assert level(subject, 15, 45) == pytest.approx(75)
-    assert level(subject, 18) == 50
-    # From 100 to 10 in an hour: at 50 after 33 minutes.
-    assert level(subject, 20, 30) == 50
-    assert level(subject, 20, 45) == pytest.approx(32.5)
-    # A step that is not in between is an ordinary point.
-    points[1]["value"] = 5
+    assert level(subject, 11, light="light.one") == 60
+    assert level(subject, 11, light="light.two") == 20
+
+
+def test_smooth_line():
+    """Like the tanh mode, which has 5 % to go at both ends of its ramp."""
+    smooth = [point("a", clock(480), 100), point("b", clock(600), 1, "smooth")]
+    subject = engine(timeline(smooth))
+    assert level(subject, 8, 30) == pytest.approx(95, abs=0.3)
+    assert level(subject, 9) == pytest.approx(50.5)
+    assert level(subject, 9, 30) == pytest.approx(6, abs=0.3)
+    # Half of it, for a line that is on its way already.
+    smooth[1]["line"]["shape"] = "fast_start"
+    subject = engine(timeline(smooth))
+    assert level(subject, 8, 6) < 86
+    assert level(subject, 9, 50) == pytest.approx(1, abs=0.5)
+
+
+def test_line_like_adaptive_lighting():
+    """The same line, moved to where the points are."""
+
+    def usual_at(hour):
+        return usual("brightness", at(hour).timestamp())
+
+    points = [
+        point("a", clock(480), usual_at(8), "adaptive"),
+        point("b", clock(720), usual_at(12) + 0.2, "adaptive"),
+        point("goes on", clock(960), None, "adaptive"),
+        point("moved", clock(1200), 20, "adaptive"),
+    ]
     subject = engine(timeline(points))
-    assert level(subject, 20, 30) == pytest.approx(7.5)
+
+    def expected(*moment):
+        return usual("brightness", at(*moment).timestamp())
+
+    # The second value is what it is there, apart from rounding.
+    assert level(subject, 10) == pytest.approx(expected(10))
+    assert level(subject, 13) == pytest.approx(expected(13))
+    assert level(subject, 16) == pytest.approx(expected(16))
+    assert level(subject, 20) == pytest.approx(20)
+    correction = 20 - expected(20)
+    assert level(subject, 18) == pytest.approx(expected(18) + correction / 2)
+    # A point that goes on follows the line from a changed value.
+    points[1]["value"] = 45
+    subject = engine(timeline(points))
+    assert level(subject, 16) == pytest.approx(45 + expected(16) - expected(12))
 
 
 def test_the_tracks_are_independent():
-    brightness = [point("a", clock(480), 20, 0), point("b", clock(720), 100, 0)]
+    brightness = [point("a", clock(480), 20), point("b", clock(720), 100)]
     color = [
-        point("a", sun("sunrise"), kelvin(2000), 0),
+        point("a", sun("sunrise"), kelvin(2000)),
         point("b", sun(), kelvin(4000)),
     ]
     subject = engine(timeline(brightness, color))
@@ -202,8 +233,8 @@ def test_based_on_other_points():
         )
 
 
-def test_halfway():
-    halfway = {"type": "halfway", "points": ["a", "b"], "offset": 10}
+def test_between_two_points():
+    halfway = {"type": "between", "points": ["a", "b"], "offset": 10}
     subject = engine(
         timeline(
             [
@@ -214,8 +245,11 @@ def test_halfway():
         ),
     )
     assert minutes(subject, "brightness")["m"] == pytest.approx(700)
+    day = deepcopy(subject.timelines[0])
+    day["brightness"][1]["anchor"]["percent"] = 90
+    assert minutes(engine(day), "brightness")["m"] == pytest.approx(868)
     # From the evening before to this morning.
-    halfway = {"type": "halfway", "points": ["b", "a"]}
+    halfway = {"type": "between", "points": ["b", "a"]}
     subject = engine(
         timeline(
             [
@@ -226,12 +260,17 @@ def test_halfway():
         ),
     )
     assert minutes(subject, "brightness")["m"] == pytest.approx(180)
+    # After the evening point it is in the night that begins on this day.
+    day = deepcopy(subject.timelines[0])
+    day["brightness"].append(day["brightness"].pop(0))
+    subject = engine(day)
+    assert minutes(subject, "brightness")["m"] == pytest.approx(180 + 1440)
 
 
 def test_scenes_have_the_lights_for_a_while():
     subject = engine(
         timeline(
-            [point("a", clock(480), 80, 0)],
+            [point("a", clock(480), 80)],
             scenes=[scene("s", clock(1290), sun("sunrise"), transition=6)],
         ),
     )
@@ -247,13 +286,13 @@ def test_scenes_have_the_lights_for_a_while():
 def test_scene_until_the_next_point():
     subject = engine(
         timeline(
-            [point("a", clock(480), 80, 0), point("b", clock(1380), 10, 15)],
+            [point("a", clock(480), 80), point("b", clock(1380), 10)],
             scenes=[scene("s", clock(1290)), scene("t", clock(1320), None, "script.x")],
         ),
     )
     assert subject.position(at(21, 40)).scene == "scene.evening"
     assert subject.position(at(22, 10)).scene == "script.x"  # The last that started.
-    assert subject.position(at(22, 46)).scene is None  # The line to "b" has begun.
+    assert subject.position(at(23, 1)).scene is None
 
 
 def test_values_per_light():
@@ -310,15 +349,23 @@ def test_offset_and_limits():
         assert (timing.at == timing.natural) is (held is None)
 
 
-def test_points_never_change_order():
-    """A point waits for the one before it."""
-    subject = engine(
-        timeline([point("sunset", sun(), 50), point("late", clock(19 * 60), 10)]),
-    )
-    for month in range(1, 13):
-        found = minutes(subject, "brightness", datetime.date(2026, month, 21))
-        assert list(found) == ["sunset", "late"]
-        assert found["sunset"] <= found["late"]
+def test_a_point_that_comes_after_the_next_one_is_left_out():
+    points = [
+        point("day", clock(480), 100),
+        point("sunset", sun(), 50),
+        point("late", clock(19 * 60)),
+        point("night", clock(22 * 60), 10),
+    ]
+    subject = engine(timeline(points))
+    winter, summer = datetime.date(2026, 1, 21), datetime.date(2026, 6, 21)
+    assert list(minutes(subject, "brightness", winter)) == [p["id"] for p in points]
+    assert list(minutes(subject, "brightness", summer)) == ["day", "late", "night"]
+    (left_out,) = (s for s in subject.day("brightness", summer) if s.overtaken_by)
+    assert left_out.point["id"] == "sunset"
+    assert left_out.overtaken_by["id"] == "late"
+    # What goes on from it still has its value.
+    assert level(subject, 19, 0, summer) == 50
+    assert level(subject, 19, 0, winter) == 50
 
 
 def test_polar_night_uses_the_nearest_sunset():
@@ -352,7 +399,7 @@ def test_daylight_saving_days(date):
 def test_started_between():
     subject = engine(
         timeline(
-            [point("a", clock(480), 20, 10), point("b", clock(720), 100, 0)],
+            [point("a", clock(480), 20), point("b", clock(720), 100)],
             scenes=[scene("s", clock(500))],
         ),
     )
@@ -361,8 +408,8 @@ def test_started_between():
         found = subject.started_between(at(*times[0]), at(*times[1]))
         return [item["id"] for item in found]
 
-    assert started((7, 49), (7, 50)) == ["a"]
-    assert started((7, 50), (7, 51)) == []
+    assert started((7, 59), (8, 0)) == ["a"]
+    assert started((8, 0), (8, 1)) == []
     assert started((8, 19), (8, 20)) == ["s"]
 
 
@@ -399,10 +446,12 @@ def _change(**changes):
         _change_point(anchor=after("brightness", "gone")),
         _change_point(anchor=after("brightness", "a")),
         _change_point(anchor=after("color", "loop")),
-        _change_point(anchor={"type": "halfway", "points": ["b", "b"]}),
+        _change_point(anchor={"type": "between", "points": ["b", "b"]}),
         _change(color=[point("c", clock(0), {"kelvin": 3000, "rgb": [1, 2, 3]})]),
         _change(scenes=[scene("s", clock(0), None, "light.x")]),
         _change(scenes=[scene("s", clock(0), after("scenes", "s"))]),
+        _change_point(anchor={"type": "between", "points": ["b"]}),
+        _change(brightness=[point("a", clock(0))]),
         _change(brightness=[]),
         _change(color=[]),
         _change(brightness=[point("a", clock(0), 5)] * 2),

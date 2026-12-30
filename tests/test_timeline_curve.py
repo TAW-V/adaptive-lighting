@@ -43,6 +43,9 @@ from homeassistant.components.adaptive_lighting.const import (
     SERVICE_SET_MANUAL_CONTROL,
 )
 from homeassistant.components.adaptive_lighting.switch import AdaptiveSwitch
+from homeassistant.components.adaptive_lighting.timeline_convert import (
+    _earlier_points,
+)
 from homeassistant.components.adaptive_lighting.timeline_store import (
     PROFILE_SCHEMA,
     TIMELINE_STORE,
@@ -65,10 +68,6 @@ from .test_switch import (
     ENTITY_LIGHT_2,
     _setup_bedtime_scene,
     setup_lights_and_switch,
-)
-from .test_timeline_switch import (
-    client,  # noqa: F401
-    ws,
 )
 
 try:
@@ -95,6 +94,17 @@ EVENING = {
 }
 RAMP = {CONF_BRIGHTNESS_MODE_TIME_DARK: 1800, CONF_BRIGHTNESS_MODE_TIME_LIGHT: 1800}
 PROFILES = {
+    "default, evening": {**SUN, **EVENING, CONF_COLOR_TEMP_MODE: "linear"},
+    "toward sleep after color ramp": {
+        **SUN,
+        CONF_ADAPT_UNTIL_SLEEP: True,
+        CONF_COLOR_TEMP_MODE: "tanh",
+    },
+    "toward sleep after ramp": {
+        **SUN,
+        CONF_ADAPT_UNTIL_SLEEP: True,
+        CONF_TRANSITION_UNTIL_SLEEP_AFTER_RAMP: True,
+    },
     "default": SUN,
     "default, fixed times": {},
     "default, toward sleep": {**SUN, CONF_ADAPT_UNTIL_SLEEP: True},
@@ -414,34 +424,35 @@ def _same_state(a, b):
     )
 
 
-# --- What can't be exactly the same
+# --- The points are where the line changes direction
 
 
-@pytest.mark.parametrize(
-    ("conf", "expected"),
-    [
-        (EVENING, ["the brightness during the night"]),
-        (EVENING | {CONF_BRIGHTNESS_MODE: "tanh"}, []),
-        (SCENE | {CONF_COLOR_TEMP_MODE: "tanh"}, []),
-        (
-            {CONF_ADAPT_UNTIL_SLEEP: True, CONF_COLOR_TEMP_MODE: "tanh"},
-            ["the color during the night"],
-        ),
-        (
-            {
-                CONF_ADAPT_UNTIL_SLEEP: True,
-                CONF_TRANSITION_UNTIL_SLEEP_AFTER_RAMP: True,
-            },
-            ["the color just after sunset"],
-        ),
-    ],
-)
-async def test_the_editor_says_what_differs(hass, client, conf, expected):  # noqa: F811
+@by_profile
+async def test_every_bend_has_a_point(hass, conf):
+    """Compare the slope of the line before and after each minute."""
     await _setup_bedtime_scene(hass)
-    switch, _ = await setup_lights_and_switch(hass, {**SUN, **conf})
-    entry_id = switch._config_entry.entry_id
-    result = (await ws(client, "import", entry_id=entry_id))["result"]
-    assert result["differences"] == expected
+    switch, _ = await setup_lights_and_switch(hass, conf)
+    timeline = as_points(switch)
+    engine = switch.create_timeline_engine(PROFILE_SCHEMA({"timelines": [timeline]}))
+    settings = switch._sun_light_settings
+    ranges = {
+        "brightness": settings.max_brightness - settings.min_brightness,
+        "color": settings.max_color_temp - settings.min_color_temp,
+    }
+    for week in range(0, 52, 3):
+        date = datetime.date(2026, 1, 7) + datetime.timedelta(weeks=week)
+        start = dt_util.start_of_local_day(date).timestamp()
+        for track, value_range in ranges.items():
+            points = [stop.at for stop in engine.stops(track, date)]
+            line = [engine.track_value(track, start + 120 * i) for i in range(721)]
+            if not all(isinstance(value, float) for value in line):
+                continue  # Toward an RGB color.
+            for i in range(1, 720):
+                bend = (line[i + 1] - 2 * line[i] + line[i - 1]) / value_range
+                if abs(bend) < 0.012:  # Smooth lines bend at most this much.
+                    continue
+                away = min(abs(at - start - 120 * i) for at in points)
+                assert away <= 240, (track, str(date), 2 * i, bend)
 
 
 # --- Timelines of earlier versions
@@ -512,8 +523,84 @@ async def test_old_sun_curve_becomes_the_same_points(hass, hass_storage, key, ti
     new = PROFILE_SCHEMA({"timelines": [as_points(switch)]})["timelines"][0]
     for track in ("brightness", "color", "scenes"):
         assert day[track] == new[track]
-    saved = hass_storage["adaptive_lighting.timeline_points"]["data"]["profiles"]
+    saved = hass_storage["adaptive_lighting.timeline_lines"]["data"]["profiles"]
     assert list(saved.values()) == [profile]
+
+
+def old_point(point_id, minute, value, minutes=None, origin=None, **line):
+    return {
+        "id": point_id,
+        "name": point_id.capitalize(),
+        "anchor": {"type": "clock", "minute": minute},
+        "value": value,
+        "lights": {},
+        "line": {"shape": "linear", "minutes": minutes, "from": origin, **line},
+        "auto_on": point_id == "auto",
+    }
+
+
+async def test_old_lines_get_a_point_for_their_start(hass, hass_storage):
+    _, profile = await convert(
+        hass,
+        hass_storage,
+        "adaptive_lighting.timeline_points",
+        {
+            "brightness": [
+                old_point("day", 480, 100),
+                old_point("auto", 960, 50, 30),
+                old_point("night", 1260, 10, 60, "day", shape="smooth"),
+            ],
+            "color": [old_point("white", 0, {"kelvin": 3000})],
+            "scenes": [],
+        },
+    )
+    (day,) = profile["timelines"]
+    found = [
+        (p["id"], p["anchor"]["minute"], p["value"], p["auto_on"])
+        for p in day["brightness"]
+    ]
+    assert found == [
+        ("day", 480, 100, False),
+        ("auto_starts", 930, None, True),
+        ("auto", 960, 50, False),
+        ("night_starts", 1170, None, False),
+        ("night", 1290, 10, False),
+    ]
+    assert day["brightness"][1]["name"] == "Auto starts"
+
+
+async def test_unchanged_points_become_the_new_points(hass, hass_storage):
+    """Those of the version that let lines start between two points."""
+    conf = PROFILES["tanh, evening, limited sunset, scene after the ramp"]
+    await _setup_bedtime_scene(hass)
+    switch, _ = await setup_lights_and_switch(hass, conf)
+    earlier = _earlier_points(
+        switch._sun_light_settings,
+        switch._configured_sleep_mode_scene,
+        switch._sleep_mode_scene_transition,
+        switch._sun_times(),
+        dt_util.now().year,
+    )
+    night = next(p for p in earlier["brightness"] if p["id"] == "night")
+    assert night["line"]["from"] == "morning"
+    earlier["color"][0]["value"] = {"kelvin": 2345}  # This one was changed.
+    old = {
+        "selection": "Automatic",
+        "timelines": [{"id": "d", "name": "D", "days": list(range(7)), **earlier}],
+    }
+    key = "adaptive_lighting.timeline_points"
+    entry_id = switch._config_entry.entry_id
+    data = {"profiles": {entry_id: old}}
+    hass_storage[key] = {"version": 1, "minor_version": 1, "key": key, "data": data}
+    hass.data.pop(TIMELINE_STORE)
+    store = await async_get_timeline_store(hass)
+    await switch._convert_old_timeline()
+    (day,) = store.get(entry_id)["timelines"]
+    new = PROFILE_SCHEMA({"timelines": [as_points(switch)]})["timelines"][0]
+    assert day["brightness"] == new["brightness"]
+    assert day["scenes"] == new["scenes"]
+    assert day["color"][0]["value"] == {"kelvin": 2345}
+    assert day["color"] != new["color"]
 
 
 async def test_old_keyframes_become_points(hass, hass_storage):
@@ -536,7 +623,10 @@ async def test_old_keyframes_become_points(hass, hass_storage):
         },
     )
     (day,) = profile["timelines"]
-    (brightness,), (color,), (scene,) = day["brightness"], day["color"], day["scenes"]
+    (start, brightness), (_, color), (scene,) = (
+        day[key] for key in ("brightness", "color", "scenes")
+    )
+    assert start["value"] is None
     assert (brightness["value"], brightness["lights"]) == (20, {ENTITY_LIGHT_2: 60})
     assert color["lights"] == {ENTITY_LIGHT_2: {"rgb": [255, 0, 0]}}
     assert scene["anchor"]["minute"] == 1294  # It started before its time.
@@ -552,7 +642,7 @@ async def test_changed_settings_of_an_old_curve_are_kept(hass, hass_storage):
         {"keyframes": [curve]},
     )
     (day,) = profile["timelines"]
-    assert max(point["value"] for point in day["brightness"]) == 70
+    assert max(point["value"] or 0 for point in day["brightness"]) == 70
     assert day["scenes"] == []
 
 

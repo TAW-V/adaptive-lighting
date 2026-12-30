@@ -1,13 +1,17 @@
 """Timelines: the brightness and color of a profile through the day.
 
 A timeline has two independent lists of points, one for the brightness and one for
-the color, and a list of scenes. A point has a value and a time, which is based on the
-clock, on the sun or on another point. Its line says how the lights get there: all the
-way from the point before it, or in the last minutes before its own time.
+the color, and a list of scenes. A point has a time, which is based on the clock, on
+the sun or on other points, and a value. A line always runs from one point to the next,
+so every moment where the lights start or stop changing is a point.
 
-A line can also start from the value of an earlier point. The points in between are
-then steps on the way: the lights stay at a step until the line has passed its value.
-That is how an evening level goes together with the dimming for the night.
+A point without a value goes on with that of the point before it. That is how a line
+stays level until a change begins. When a point comes after the next one on some day,
+because one of them follows the sun, it is left out on that day.
+
+The shape of a line can be the one that Adaptive Lighting itself has between the two
+moments. With the points that `timeline_import.py` makes, the result is then the same
+as without a timeline.
 
 A scene or script has the lights from its start until its end. The points go on below
 it, so the lights continue with them when it ends.
@@ -21,19 +25,21 @@ from __future__ import annotations
 import datetime
 import functools
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import astral.sun
 from homeassistant.util.color import color_temperature_to_rgb
 
-from .color_and_brightness import lerp_color_hsv, scaled_tanh
+from .color_and_brightness import lerp_color_hsv
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from astral import Observer
+
+    from .color_and_brightness import SunLightSettings
 
 BRIGHTNESS = "brightness"
 COLOR = "color"
@@ -53,7 +59,17 @@ SUN_EVENTS = (
     "rising",
     "setting",
 )
-SHAPES = ("linear", "smooth", "ease_in", "ease_out", "ease_in_out")
+# "adaptive" is the line that Adaptive Lighting itself draws between two moments.
+ADAPTIVE = "adaptive"
+SHAPES = (
+    ADAPTIVE,
+    "linear",
+    "smooth",
+    "ease_in",
+    "ease_out",
+    "ease_in_out",
+    "fast_start",
+)
 
 DAY_MINUTES = 24 * 60
 LAST_MINUTE = DAY_MINUTES - 1
@@ -69,8 +85,12 @@ _FALLBACK_MINUTES = {
     "dusk": 18 * 60 + 30,
     "midnight": 0,
 }
-# The smooth shape has 5 % to go at both ends of its line, and goes on after it.
-_STEEPNESS = 2 * math.atanh(0.9)
+# The smooth shape is twice as long as the ramp of the tanh modes, of which it looks
+# the same: these are at 5 % and 95 % at the ends of their ramp.
+_STEEPNESS = 4 * math.atanh(0.9)
+# Adaptive Lighting's own line is followed exactly between points that are this close
+# to it: less than a light can show.
+_CLOSE = {BRIGHTNESS: 0.3, COLOR: 20.0}
 
 type RGB = tuple[int, int, int]
 type Value = float | tuple[float, float, float]  # Percent or kelvin, or RGB.
@@ -122,10 +142,12 @@ def ease(fraction: float, shape: str) -> float:
         return 1 - (1 - x) ** 2
     if shape == "ease_in_out":
         return x * x * (3 - 2 * x)
-    if shape == "smooth":
-        # Stretched to start at 0 and end at 1.
-        y = scaled_tanh(x, x1=0, x2=1, y1=0.05, y2=0.95, y_min=0, y_max=1)
-        return max(0.0, min(1.0, (y - 0.05) / 0.9))
+    if shape in ("smooth", "fast_start"):
+        # The second half of the smooth shape has the fast start.
+        y = x if shape == "smooth" else (1 + x) / 2
+        end = math.tanh(_STEEPNESS / 2)
+        y = (math.tanh(_STEEPNESS * (y - 0.5)) / end + 1) / 2
+        return y if shape == "smooth" else 2 * y - 1
     return x
 
 
@@ -240,6 +262,24 @@ class SunTimes:
         return self._ranges[key]
 
 
+def adaptive_curve(settings: SunLightSettings) -> Callable[[str, float], Value]:
+    """Get what Adaptive Lighting does without a timeline, by track and timestamp."""
+
+    @functools.lru_cache(maxsize=4096)
+    def value(track: str, now: float) -> Value:
+        moment = datetime.datetime.fromtimestamp(now, datetime.UTC)
+        if track == BRIGHTNESS:
+            brightness = settings.brightness_pct(moment, is_sleep=False)
+            assert brightness is not None
+            return float(brightness)
+        found = settings.brightness_and_color(moment, is_sleep=False)
+        if found["force_rgb_color"]:
+            return tuple(found["rgb_color"])
+        return float(found["color_temp_kelvin"])
+
+    return value
+
+
 class Timing(NamedTuple):
     """When a point is, and what decided that."""
 
@@ -249,40 +289,15 @@ class Timing(NamedTuple):
 
 
 @dataclass(slots=True)
-class _Line:
-    """A point on a certain day, with the line toward it."""
+class Stop:
+    """A point on a certain day; the line toward it comes from the one before it."""
 
     at: float
-    start: float
-    begin: float  # From here on the line counts; before `start` if it is smooth.
-    value: Value
-    shape: str
-    minutes: float | None
+    value: Value | None  # None until it is known what it goes on from.
     point: dict[str, Any]
     date: datetime.date
-    steps: list[_Line] = field(default_factory=list)
-    falling: bool = True  # Where a line with steps goes to.
-
-    def _smooth(self, x: float) -> float:
-        return 0.5 * (math.tanh(_STEEPNESS * (x - 0.5)) + 1)
-
-    def progress(self, now: float) -> float:
-        """How far the lights are toward this point, 0-1."""
-        if now < self.begin:
-            return 0.0
-        length = self.at - self.start
-        if length <= 0:
-            return 1.0 if now >= self.at else 0.0
-        x = (now - self.start) / length
-        if self.shape == "smooth" and self.minutes is not None:
-            # It doesn't jump where it begins, also when there is little time for it.
-            before = self._smooth((self.begin - self.start) / length)
-            return (self._smooth(x) - before) / (1 - before)
-        return ease(x, self.shape)
-
-    def moving(self, now: float) -> bool:
-        """Whether the lights are on the line, not counting what is left after it."""
-        return self.start < now < self.at
+    # The next point, if that comes first on this day: then this one is left out.
+    overtaken_by: dict[str, Any] | None = None
 
 
 class ActiveScene(NamedTuple):
@@ -333,13 +348,23 @@ class Position:
 class TimelineEngine:
     """Evaluates the timelines of one profile."""
 
-    def __init__(self, profile: dict[str, Any], sun: SunTimes) -> None:
-        """Initialize with a validated profile."""
+    def __init__(
+        self,
+        profile: dict[str, Any],
+        sun: SunTimes,
+        adaptive: Callable[[str, float], Value],
+    ) -> None:
+        """Initialize with a validated profile.
+
+        `adaptive` returns what Adaptive Lighting does at a timestamp without a
+        timeline, for a track.
+        """
         self.sun = sun
+        self._adaptive = adaptive
         self.timelines: list[dict[str, Any]] = profile["timelines"]
         self.selection: str = profile["selection"]
         self._forced: dict[datetime.date, str] = {}
-        self._lines: dict[tuple[str, datetime.date, str | None], list[_Line]] = {}
+        self._stops: dict[tuple[str, datetime.date, str | None], list[Stop]] = {}
         self._scenes: dict[datetime.date, list[tuple[float, float, ActiveScene]]] = {}
 
     @property
@@ -350,7 +375,7 @@ class TimelineEngine:
     def show_on(self, date: datetime.date, timeline_id: str) -> None:
         """Use a timeline on a day, whatever its weekdays (for the editor)."""
         self._forced[date] = timeline_id
-        self._lines.clear()
+        self._stops.clear()
         self._scenes.clear()
 
     def timeline_on(self, date: datetime.date) -> dict[str, Any]:
@@ -408,7 +433,8 @@ class TimelineEngine:
             assert other is not None
             at = self.timing(timeline, anchor["track"], other["anchor"], date).at
         else:
-            at = self._halfway(timeline, track, anchor, date)
+            start, end = self.between(timeline, track, anchor, date)
+            at = start + (end - start) * anchor["percent"] / 100
         natural = at + anchor["offset"] * 60
         at, held = natural, None
         if anchor["earliest"] is not None:
@@ -421,122 +447,121 @@ class TimelineEngine:
                 at, held = limit, "latest"
         return Timing(at, natural, held)
 
-    def _halfway(
+    def between(
         self,
         timeline: dict[str, Any],
         track: str,
         anchor: dict[str, Any],
         date: datetime.date,
-    ) -> float:
-        """Halfway from one point to another, which can be on the next day."""
-        ids = [point["id"] for point in timeline[track]]
-        first, last = (find_point(timeline, track, i) for i in anchor["points"])
-        assert first is not None
-        assert last is not None
-        before = date
-        if ids.index(first["id"]) >= ids.index(last["id"]):
-            before = date - timedelta(days=1)
-        return (
-            self.timing(timeline, track, first["anchor"], before).at
-            + self.timing(timeline, track, last["anchor"], date).at
-        ) / 2
+    ) -> tuple[float, float]:
+        """When the two points are; the second one can be on the next day."""
+        points = timeline[track]
+        places = {point["id"]: index for index, point in enumerate(points)}
+        first, last = (places[point_id] for point_id in anchor["points"])
+        own = next(i for i, point in enumerate(points) if point["anchor"] is anchor)
+        start_date = end_date = date
+        if first > last:
+            # Through the night: the one that this day has begun, or will begin.
+            if own < first:
+                start_date -= timedelta(days=1)
+            else:
+                end_date += timedelta(days=1)
+        start = self.timing(timeline, track, points[first]["anchor"], start_date).at
+        end = self.timing(timeline, track, points[last]["anchor"], end_date).at
+        return start, end
 
     # --- Points
 
-    def _values(self, track: str, date: datetime.date, light: str | None) -> list[Any]:
-        timeline = self.timeline_on(date)
-        return [
-            (
-                point,
-                stored_value(track, point["lights"].get(light, point["value"])),
-                self.timing(timeline, track, point["anchor"], date).at,
-            )
-            for point in timeline[track]
-        ]
+    def _in_order(self, track: str, date: datetime.date) -> list[Stop]:
+        """The points of some days around a day, also those that are left out."""
+        found: list[Stop] = []
+        kept: list[Stop] = []
+        for days in range(-3, 4):
+            day = date + timedelta(days=days)
+            timeline = self.timeline_on(day)
+            for point in timeline[track]:
+                at = self.timing(timeline, track, point["anchor"], day).at
+                while kept and kept[-1].at > at + 0.5:
+                    kept.pop().overtaken_by = point
+                stop = Stop(at, None, point, day)
+                found.append(stop)
+                kept.append(stop)
+        return found
 
-    @staticmethod
-    def _steps(values: list[Any], index: int) -> int | None:
-        """Where the line toward a point starts, if it has steps on its way."""
-        origin = values[index][0]["line"]["from"]
-        if origin is None:
-            return None
-        first = next(
-            (i for i in range(index - 1) if values[i][0]["id"] == origin),
-            None,
-        )
-        if first is None:
-            return None
-        start, *steps, end = (value for _, value, _ in values[first : index + 1])
-        if not all(isinstance(value, float) for value in (start, *steps, end)):
-            return None
-        # A step that isn't on the way is a point like any other.
-        low, high = min(start, end), max(start, end)
-        return first if all(low <= value <= high for value in steps) else None
-
-    @staticmethod
-    def _line(
-        previous: float,
-        at: float,
-        value: Value,
-        point: dict[str, Any],
+    def _with_values(
+        self,
+        track: str,
         date: datetime.date,
-    ) -> _Line:
-        line = point["line"]
-        minutes, shape = line["minutes"], line["shape"]
-        start = begin = previous if minutes is None else at - minutes * 60
-        if minutes is not None and shape == "smooth":
-            begin = min(at, (previous + start) / 2)
-        elif start < previous:
-            start = begin = previous  # There is less time than it should take.
-        return _Line(at, start, begin, value, shape, minutes, point, date)
+        light: str | None,
+    ) -> list[Stop]:
+        """The points of some days around a day with their values, cached."""
+        if light is not None and not self._has_own_values(track, date, light):
+            light = None
+        key = (track, date, light)
+        if key in self._stops:
+            return self._stops[key]
+        stops: list[Stop] = []
+        before: Stop | None = None
+        for stop in self._in_order(track, date):
+            own = stop.point["lights"].get(light, stop.point["value"])
+            if own is not None:
+                stop.value = stored_value(track, own)
+            elif before is not None:
+                stop.value = self._go_on(track, before, stop)
+            else:
+                continue  # Before the first value; too long ago to matter.
+            stops.append(stop)
+            if own is not None or stop.overtaken_by is None:
+                before = stop
+        if len(self._stops) > 60:
+            self._stops.clear()
+        self._stops[key] = stops
+        return stops
 
-    def lines(
+    def stops(
         self,
         track: str,
         date: datetime.date,
         light: str | None = None,
-    ) -> list[_Line]:
-        """The points of a track around a day, each with the steps before it."""
-        if light is not None and not self._has_own_values(track, date, light):
-            light = None
-        key = (track, date, light)
-        if key in self._lines:
-            return self._lines[key]
-        lines: list[_Line] = []
-        for days in range(-2, 3):
-            day = date + timedelta(days=days)
-            values = self._values(track, day, light)
-            first_steps = {}
-            for index in range(len(values)):
-                if (first := self._steps(values, index)) is not None:
-                    first_steps[index] = first
-            steps = {
-                step: index
-                for index, first in first_steps.items()
-                for step in range(first + 1, index)
-            }
-            waiting: list[_Line] = []
-            for index, (point, value, at) in enumerate(values):
-                on_the_way = index in steps
-                before = waiting if on_the_way and waiting else lines
-                previous = before[-1].at if before else at - DAY_MINUTES * 60
-                line = self._line(previous, max(at, previous + 60), value, point, day)
-                if on_the_way:
-                    waiting.append(line)
-                else:
-                    line.steps, waiting = waiting, []
-                    if line.steps:
-                        line.falling = value <= lines[-1].value
-                    lines.append(line)
-        if len(self._lines) > 60:
-            self._lines.clear()
-        self._lines[key] = lines
-        return lines
+    ) -> list[Stop]:
+        """The points that lines run between around a day."""
+        found = self._with_values(track, date, light)
+        return [stop for stop in found if stop.overtaken_by is None]
+
+    def _go_on(self, track: str, before: Stop, stop: Stop) -> Value:
+        """The value of a point without its own: that of the point before it.
+
+        That is also so on a day on which the point before it is left out.
+        """
+        assert before.value is not None
+        if stop.point["line"]["shape"] != ADAPTIVE:
+            return before.value
+        value = self._adaptive(track, stop.at)
+        if before.overtaken_by is not None:
+            near = self._close(track, before.value, value, times=10)
+            return value if near else before.value
+        start = self._adaptive(track, before.at)
+        if self._close(track, before.value, start):
+            return value
+        if all(isinstance(v, float) for v in (before.value, start, value)):
+            return self._limited(track, before.value + value - start)  # type: ignore[operator]
+        return before.value
+
+    @staticmethod
+    def _limited(track: str, value: float) -> float:
+        low, high = (1.0, 100.0) if track == BRIGHTNESS else (1000.0, 10000.0)
+        return max(low, min(high, value))
+
+    @staticmethod
+    def _close(track: str, a: Value, b: Value, times: float = 1) -> bool:
+        if isinstance(a, float) and isinstance(b, float):
+            return abs(a - b) <= times * _CLOSE[track]
+        return a == b
 
     def _has_own_values(self, track: str, date: datetime.date, light: str) -> bool:
         return any(
             light in point["lights"]
-            for days in range(-2, 3)
+            for days in range(-3, 4)
             for point in self.timeline_on(date + timedelta(days=days))[track]
         )
 
@@ -545,23 +570,36 @@ class TimelineEngine:
 
     def track_value(self, track: str, now: float, light: str | None = None) -> Value:
         """What a track shows at a moment."""
-        lines = self.lines(track, self._date(now), light)
-        current = max(
-            (i for i, line in enumerate(lines) if line.begin <= now),
-            default=0,
-        )
-        value = lines[0].value
-        for line in lines[1 : current + 1]:
-            value = mix(value, line.value, line.progress(now))
-        moving = lines[current].moving(now)
-        base = value
-        for line in lines[current : current + 2]:
-            for step in line.steps:
-                if step.begin <= now:
-                    moving = moving or step.moving(now)
-                    limit = min if line.falling else max
-                    value = mix(value, limit(step.value, base), step.progress(now))
-        if track == COLOR and isinstance(value, float) and moving:
+        stops = self.stops(track, self._date(now), light)
+        index = next(i for i, stop in enumerate(stops) if stop.at > now)
+        before, after = stops[index - 1], stops[index]
+        start, end = before.value, after.value
+        assert start is not None
+        assert end is not None
+        x = (now - before.at) / (after.at - before.at)
+        shape = after.point["line"]["shape"]
+        if shape == ADAPTIVE:
+            own_start = self._adaptive(track, before.at)
+            own_end = self._adaptive(track, after.at)
+            value = self._adaptive(track, now)
+            same = self._close(track, start, own_start), self._close(
+                track,
+                end,
+                own_end,
+            )
+            if all(same):
+                return value
+            if all(
+                isinstance(v, float) for v in (start, end, own_start, own_end, value)
+            ):
+                # The same line, moved to where the points are.
+                first = 0.0 if same[0] else start - own_start  # type: ignore[operator]
+                last = 0.0 if same[1] else end - own_end  # type: ignore[operator]
+                moved = value + first + (last - first) * x  # type: ignore[operator]
+                return self._limited(track, moved)
+            shape = "smooth"
+        value = mix(start, end, ease(x, shape))
+        if track == COLOR and isinstance(value, float) and start != end:
             value = 5.0 * round(value / 5)
         return value
 
@@ -575,14 +613,15 @@ class TimelineEngine:
             for point in self.timeline_on(date + timedelta(days=days))[track]
         )
 
-    def day(self, track: str, date: datetime.date) -> list[_Line]:
-        """All points of a day in their order."""
-        return [
-            line
-            for main in self.lines(track, date)
-            for line in (*main.steps, main)
-            if line.date == date
-        ]
+    def day(
+        self,
+        track: str,
+        date: datetime.date,
+        light: str | None = None,
+    ) -> list[Stop]:
+        """All points of a day in their order, also those that are left out."""
+        found = self._with_values(track, date, light)
+        return [stop for stop in found if stop.date == date]
 
     # --- Scenes
 
@@ -626,10 +665,10 @@ class TimelineEngine:
             return self.timing(following, SCENES, anchor, tomorrow).at
         return min(
             (
-                line.start
+                stop.at
                 for track in TRACKS
-                for line in self.lines(track, date)
-                if line.start > start
+                for stop in self.stops(track, date)
+                if stop.at > start
             ),
             default=start + DAY_MINUTES * 60,
         )
@@ -657,21 +696,20 @@ class TimelineEngine:
         name = self.timeline_on(self._date(stamp))["name"]
         return Position(self, now, name, self.scene_at(stamp))
 
-    def _all_lines(self, now: float) -> Iterator[_Line]:
+    def _all_stops(self, now: float) -> Iterator[Stop]:
         for track in TRACKS:
-            for line in self.lines(track, self._date(now)):
-                yield from (*line.steps, line)
+            yield from self.stops(track, self._date(now))
 
     def started_between(
         self,
         begin: datetime.datetime,
         end: datetime.datetime,
     ) -> list[dict[str, Any]]:
-        """Points and scenes that start after `begin` and not after `end`."""
+        """Points and scenes that are after `begin` and not after `end`."""
         first, last = begin.timestamp(), end.timestamp()
         date = self._date(last)
         return [
-            line.point for line in self._all_lines(last) if first < line.start <= last
+            stop.point for stop in self._all_stops(last) if first < stop.at <= last
         ] + [
             scene.item
             for days in (-1, 0)
@@ -683,9 +721,7 @@ class TimelineEngine:
         """Return when something starts or finishes changing."""
         stamp = now.timestamp()
         date = self._date(stamp)
-        times = [
-            at for line in self._all_lines(stamp) for at in (line.start, line.at)
-        ] + [
+        times = [stop.at for stop in self._all_stops(stamp)] + [
             at
             for days in (-1, 0, 1)
             for start, end, _ in self.scenes_on(date + timedelta(days=days))
@@ -698,13 +734,13 @@ class TimelineEngine:
 
     def shortest_change(self, now: datetime.datetime) -> float | None:
         """Length in seconds of the shortest line that the lights are on now."""
-        stamp = now.timestamp()
-        return min(
-            (
-                line.at - line.start
-                for line in self._all_lines(stamp)
-                # Also when called for the start itself.
-                if line.start - 0.01 <= stamp < line.at
-            ),
-            default=None,
-        )
+        # Also when called for the start itself.
+        stamp = now.timestamp() + 0.01
+        lengths = []
+        for track in TRACKS:
+            stops = self.stops(track, self._date(stamp))
+            index = next(i for i, stop in enumerate(stops) if stop.at > stamp)
+            before, after = stops[index - 1], stops[index]
+            if before.value != after.value or after.point["line"]["shape"] == ADAPTIVE:
+                lengths.append(after.at - before.at)
+        return min(lengths, default=None)

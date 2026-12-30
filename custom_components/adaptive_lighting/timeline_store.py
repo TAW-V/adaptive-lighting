@@ -11,6 +11,7 @@ from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN
 from .timeline import (
+    ADAPTIVE,
     BRIGHTNESS,
     COLOR,
     DAY_MINUTES,
@@ -32,10 +33,14 @@ if TYPE_CHECKING:
 TIMELINE_STORE = f"{DOMAIN}_timelines"
 SIGNAL_TIMELINE = f"{DOMAIN}_timeline_changed_{{}}"
 _STORAGE_VERSION = 1
-_STORAGE_KEY = f"{DOMAIN}.timeline_points"
-# Timelines of earlier versions, with keyframes; the newest first. These files are
-# only read, so that such a version still finds its timelines.
-_OLD_STORAGE_KEYS = (f"{DOMAIN}.timeline_tracks", f"{DOMAIN}.timelines")
+_STORAGE_KEY = f"{DOMAIN}.timeline_lines"
+# Timelines of earlier versions, see `timeline_convert.py`; the newest first. These
+# files are only read, so that such a version still finds its timelines.
+_OLD_STORAGE_KEYS = (
+    f"{DOMAIN}.timeline_points",
+    f"{DOMAIN}.timeline_tracks",
+    f"{DOMAIN}.timelines",
+)
 
 _ID = vol.All(str, vol.Length(min=1, max=64))
 _NAME = vol.All(str, vol.Strip, vol.Length(max=64))
@@ -115,9 +120,13 @@ _ANCHOR = vol.Any(
     ),
     vol.All(
         {
-            # Halfway from one point of the same track to another.
-            vol.Required("type"): "halfway",
+            # Part of the way from one point of the same track to another.
+            vol.Required("type"): "between",
             vol.Required("points"): vol.All([_ID], vol.Length(min=2, max=2)),
+            vol.Optional("percent", default=50): vol.All(
+                _NUMBER,
+                vol.Range(min=0, max=100),
+            ),
             **_OFFSET_AND_LIMITS,
         },
         _limits,
@@ -130,18 +139,17 @@ def _point(value: Any) -> dict[Any, Any]:
         vol.Required("id"): _ID,
         vol.Optional("name", default=""): _NAME,
         vol.Required("anchor"): _ANCHOR,
-        vol.Required("value"): value,
+        # None: goes on from the point before it.
+        vol.Required("value"): vol.Any(None, value),
         # The lights with a value of their own.
         vol.Optional("lights", default=dict): {_entity_id("light"): value},
+        # The line toward this point, from the one before it.
         vol.Required("line"): {
             vol.Optional("shape", default="linear"): vol.In(SHAPES),
-            # None: all the way from the point before it.
-            vol.Optional("minutes", default=None): vol.Any(
-                None,
-                vol.All(_NUMBER, vol.Range(min=0, max=DAY_MINUTES)),
+            # What the editor changes the shape to when an adaptive line is moved.
+            vol.Optional("plain", default="linear"): vol.In(
+                [shape for shape in SHAPES if shape != ADAPTIVE],
             ),
-            # The earlier point that the line starts from; None: the one before it.
-            vol.Optional("from", default=None): vol.Any(None, _ID),
         },
         vol.Optional("auto_on", default=False): bool,
     }
@@ -199,6 +207,9 @@ def _check_timeline(timeline: dict[str, Any]) -> dict[str, Any]:
         msg = "the brightness and the temperature both need a point"
         raise vol.Invalid(msg)
     for track in TRACKS:
+        if all(point["value"] is None for point in timeline[track]):
+            msg = "at least one point needs a value of its own"
+            raise vol.Invalid(msg)
         for point in timeline[track]:
             _check_anchor(timeline, track, point["anchor"], ((track, point["id"]),))
     for scene in timeline[SCENES]:
@@ -217,10 +228,10 @@ def _check_anchor(
     """Reject a time that is based on nothing, or in the end on itself."""
     if anchor["type"] == "point":
         others = [(anchor["track"], anchor["id"])]
-    elif anchor["type"] == "halfway":
+    elif anchor["type"] == "between":
         others = [(track, point_id) for point_id in anchor["points"]]
         if track == SCENES or len(set(others)) == 1:
-            msg = "halfway needs two points of the same kind"
+            msg = "a time between two points needs two points of the same kind"
             raise vol.Invalid(msg)
     else:
         return

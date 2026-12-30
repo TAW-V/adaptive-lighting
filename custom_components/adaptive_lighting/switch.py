@@ -222,10 +222,12 @@ from .timeline import (
     LightValue,
     SunTimes,
     TimelineEngine,
+    adaptive_curve,
     closest_kelvin,
     kelvin_to_rgb,
 )
-from .timeline_import import convert_timeline, differences, points_from_settings
+from .timeline_convert import convert_timeline
+from .timeline_import import points_from_settings
 from .timeline_store import SIGNAL_TIMELINE, TIMELINE_STORE
 
 if TYPE_CHECKING:
@@ -237,7 +239,7 @@ if TYPE_CHECKING:
     from homeassistant.helpers.typing import NoEventData
 
     from .hass_utils import ServiceCallDispatch
-    from .timeline import Position
+    from .timeline import Position, Value
 
     class EventCallServiceData(TypedDict):
         """Payload of Home Assistant's service call event."""
@@ -1159,6 +1161,9 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
 
         # Timelines (see `timeline.py`); None: use the sun curve.
         self._timeline: TimelineEngine | None = None
+        self._timeline_curve: (
+            tuple[SunLightSettings, Callable[[str, float], Value]] | None
+        ) = None
         self._timeline_position: Position | None = None
         # The scene/script of the keyframe that owned the lights at the last update.
         self._timeline_scene: str | None = None
@@ -1689,10 +1694,6 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             # The profile does what its options say; the old file is still there.
             _LOGGER.exception("%s: The stored timeline can't be converted", self._name)
 
-    def points_differ(self) -> list[str]:
-        """Say where `points` don't do exactly the same as this profile."""
-        return differences(self._sun_light_settings, self._configured_sleep_mode_scene)
-
     def points(self) -> dict[str, Any]:
         """Get the points that do the same as this profile without a timeline."""
         return points_from_settings(
@@ -1779,7 +1780,23 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
 
     def create_timeline_engine(self, profile: dict[str, Any]) -> TimelineEngine:
         """Create an engine for the stored timelines or for a draft of them."""
-        return TimelineEngine(profile, self._sun_times())
+        return TimelineEngine(profile, self._sun_times(), self._adaptive_curve())
+
+    def _adaptive_curve(self) -> Callable[[str, float], Value]:
+        """Get what these settings do without a timeline, with its cached moments.
+
+        The editor calculates the same day over and over while a point is dragged.
+        """
+        settings = replace(
+            self._sun_light_settings,
+            intensity=100,  # That is applied to the result.
+            # A scene for the night is in the timeline by itself.
+            adapt_until_sleep=self._sun_light_settings.adapt_until_sleep
+            and self._configured_sleep_mode_scene is None,
+        )
+        if self._timeline_curve is None or self._timeline_curve[0] != settings:
+            self._timeline_curve = settings, adaptive_curve(settings)
+        return self._timeline_curve[1]
 
     def _sun_times(self) -> SunTimes:
         return SunTimes(
@@ -1833,7 +1850,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         point = self._timeline.next_boundary(now) or now + timedelta(hours=6)
         if (length := self._timeline.shortest_change(now)) is not None:
             # Lights that are still in a transition are skipped.
-            step = max(5.0, length / 20, self._transition + 2)
+            step = max(5.0, length / 40, self._transition + 2)
             if step < self._interval.total_seconds():
                 point = min(point, now + timedelta(seconds=step))
         self._remove_timeline_point = async_track_point_in_utc_time(
