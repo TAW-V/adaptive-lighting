@@ -4,7 +4,8 @@
  * A plain web component without dependencies or a build step: this file is what
  * the browser loads. All calculations are done by the integration
  * (`timeline.py`) through websocket commands, so the chart always shows what
- * the lights will do.
+ * the lights will do. While something is dragged, it follows the pointer by
+ * itself and the calculated chart catches up.
  */
 
 const API = "adaptive_lighting/timeline/";
@@ -48,7 +49,30 @@ const MOMENTS = {
   sunset: "Sunset of the curve",
   dimmed: "Dimmed",
   scene: "Scene starts",
+  noon: "Coolest",
 };
+// What the times of the moments are relative to; `option` has the minutes.
+const MOMENT_TIMES = {
+  bright: "after sunrise of the curve",
+  dimming: "before sunset of the curve",
+  dimmed: "after sunset of the curve",
+  scene: "after sunset of the curve",
+  evening_full: "after the evening starts",
+};
+const TRACKS = {
+  brightness: { name: "Brightness", unit: "%", low: 1, high: 100, step: 1, key: 5 },
+  color: { name: "Temperature", unit: "K", low: 1000, high: 10000, step: 50, key: 100 },
+};
+const LISTS = ["brightness", "color", "scenes"];
+// Settings that a timeline has once, for the sun curves of both tracks.
+const SHARED = [
+  "sunrise_time", "min_sunrise_time", "max_sunrise_time", "sunrise_offset",
+  "sunset_time", "min_sunset_time", "max_sunset_time", "sunset_offset",
+  "transition_until_sleep", "transition_until_sleep_after_ramp",
+  "sleep_mode_scene", "sleep_mode_scene_transition",
+];
+// While dragging, the chart is calculated at most once in this time.
+const CALCULATE_MS = 150;
 const LAST = 1439;
 const PLAY_SECONDS = 60;
 
@@ -77,7 +101,8 @@ const toHex = (rgb) => `#${rgb.map((v) => v.toString(16).padStart(2, "0")).join(
 const fromHex = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
 const isScene = (keyframe) => keyframe.look.type === "scene";
 const isCurve = (keyframe) => keyframe.look.type === "sun";
-const isLight = (keyframe) => keyframe.look.type === "light";
+const isValue = (keyframe) => keyframe.look.type === "value";
+const signed = (minutes) => `${minutes < 0 ? "−" : "+"}${Math.abs(Math.round(minutes))} min`;
 
 const STYLE = `
 :host { display:block; min-height:100vh; background:var(--primary-background-color);
@@ -127,11 +152,23 @@ input[type=color] { width:44px; height:36px; padding:2px; border:1px solid var(-
 svg { display:block; width:100%; overflow:visible; }
 svg text { fill:var(--secondary-text-color); font-size:11px; }
 .grid { stroke:var(--divider-color); stroke-width:1; }
-.handle { cursor:grab; }
-.handle.dragging { cursor:grabbing; }
+.handle { cursor:pointer; }
+.handle.h { cursor:ew-resize; }
+.handle.v { cursor:ns-resize; }
+.handle.h.v { cursor:move; }
+.handle.selected, .handle.selected * { touch-action:none; }
+.handle:focus:not(:focus-visible), .handle.selected:focus, .handle.selected[tabindex]:focus-visible { outline:none; }
+svg ~ svg.pressed { position:absolute; inset:0; opacity:0; pointer-events:none; }
+.handle .arrow { fill:var(--primary-color); stroke:none; pointer-events:none; }
+.bubble { pointer-events:none; }
+.bubble rect { fill:var(--primary-text-color); }
+.bubble text { fill:var(--primary-background-color); font-size:13px; font-weight:500; }
+.title { font-size:13px; font-weight:500; fill:var(--primary-text-color); }
+.track { border-top:3px solid var(--primary-color); }
+h2 .muted { font-weight:400; }
+.point { background:var(--secondary-background-color); border-radius:10px; padding:10px 12px; margin-bottom:10px; }
 .handle circle, .handle rect.knob { stroke:var(--card-background-color); stroke-width:2; }
 .handle .ring { fill:none; stroke:var(--primary-color); stroke-width:3; }
-.handle line { stroke:var(--secondary-text-color); stroke-dasharray:3 3; }
 .now { stroke:var(--error-color); stroke-width:2; }
 .play { stroke:var(--primary-color); stroke-width:2; }
 .room { display:grid; grid-template-columns:150px 1fr; gap:4px 12px; align-items:center; padding:8px 0;
@@ -148,11 +185,14 @@ svg text { fill:var(--secondary-text-color); font-size:11px; }
 .setting label { display:inline-flex; align-items:center; gap:6px; }
 .setting select { min-width:0; }
 .fields { display:flex; flex-wrap:wrap; align-items:center; gap:6px 12px; flex:1; min-width:210px; }
+.keep { display:inline-flex; flex-wrap:wrap; align-items:center; gap:6px; }
 .moments { display:flex; flex-wrap:wrap; gap:4px 14px; margin-top:8px; }
 .moments b { font-weight:500; color:var(--primary-text-color); font-variant-numeric:tabular-nums; }
+details { margin-top:8px; }
 details summary { cursor:pointer; padding:12px 0 8px; color:var(--primary-color); border-top:1px solid var(--divider-color); }
 .handle path { stroke:var(--card-background-color); stroke-width:1.5; fill:var(--primary-text-color); }
-.handle line.tick { stroke-dasharray:2 3; stroke-opacity:.6; }
+line.tick { stroke:var(--secondary-text-color); stroke-dasharray:2 3; stroke-opacity:.6; }
+line.tick.selected { stroke:var(--primary-color); stroke-opacity:1; }
 .chip { display:inline-flex; align-items:center; gap:6px; border-radius:14px; padding:3px 4px 3px 12px;
   background:var(--secondary-background-color); }
 .chip button { min-height:28px; padding:2px 10px; }
@@ -181,7 +221,9 @@ class LightTimelines extends HTMLElement {
     this._busy = {};
     this._entry = null; // null: the whole house.
     this._timeline = null;
-    this._keyframe = null;
+    this._selected = {}; // By list (track or scenes): the id of a keyframe.
+    this._active = null; // { track, id, moment }: what was selected last.
+    this._drag = null; // What is dragged, and where it is.
     this._group = null; // The keyframe selected in the whole house view.
     this._together = new Set();
     this._light = null; // The light in the chart; null: all lights.
@@ -278,18 +320,43 @@ class LightTimelines extends HTMLElement {
     return this._draft?.timelines.find((t) => t.id === this._timeline);
   }
 
-  get _currentKeyframe() {
-    return this._currentTimeline?.keyframes.find((k) => k.id === this._keyframe);
+  /** The selected keyframe of a track, or a selected scene. */
+  _current(track) {
+    return this._currentTimeline?.[track]?.find((k) => k.id === this._selected[track]);
   }
 
-  /** Without a choice, show the settings of the sun curve, if there is one. */
-  _selectCurve() {
-    if (!this._currentKeyframe) this._keyframe = this._currentTimeline?.keyframes.find(isCurve)?.id ?? null;
+  /** The curve of a track to show the settings of. */
+  _curveOf(track) {
+    const current = this._current(track);
+    if (current) return isCurve(current) ? current : null;
+    return this._currentTimeline[track].find(isCurve) ?? null;
   }
 
-  /** Whether the timeline is nothing but the sun curve, all day. */
-  _onlyCurve(timeline) {
-    return timeline.keyframes.length === 1 && isCurve(timeline.keyframes[0]);
+  _select(track, id, moment = null) {
+    if (track === "scenes") this._selected = { scenes: id };
+    else this._selected = { ...this._selected, [track]: id, scenes: null };
+    this._active = { track, id, moment };
+  }
+
+  _unselect(track) {
+    this._selected[track] = null;
+    if (this._active?.track === track) this._active = null;
+  }
+
+  /** Whether a track is nothing but the sun curve, all day. */
+  _onlyCurve(timeline, track) {
+    return timeline[track].length === 1 && isCurve(timeline[track][0]);
+  }
+
+  /** Whether a timeline does exactly what the profile says. */
+  _pristine(timeline) {
+    return (
+      !timeline.scenes.length &&
+      !Object.keys(timeline.sun).length &&
+      Object.keys(TRACKS).every(
+        (track) => this._onlyCurve(timeline, track) && !Object.keys(timeline[track][0].look.settings).length,
+      )
+    );
   }
 
   /** Remember the drafts before a change; moves of one control are one step. */
@@ -307,7 +374,7 @@ class LightTimelines extends HTMLElement {
 
   _restore(drafts) {
     this._drafts = kept.drafts = drafts;
-    this._lastKey = null;
+    this._lastKey = this._drag = null;
     if (this._entry && !this._draft) this._entry = null;
     if (this._entry && !this._currentTimeline) this._timeline = this._draft.timelines[0].id;
     if (this._group && !this._find(this._group)) this._group = null;
@@ -346,7 +413,8 @@ class LightTimelines extends HTMLElement {
     this._load(); // The select entity may be new.
   }
 
-  /** Calculate a profile's day; the newest request wins. */
+  /** Calculate a profile's day. Every result is shown; changes in between are
+   * calculated after it. */
   async _evaluate(entryId) {
     if (this._busy[entryId]) {
       this._busy[entryId] = "again";
@@ -355,6 +423,8 @@ class LightTimelines extends HTMLElement {
     const timeline = entryId === this._entry ? this._currentTimeline : this._activeTimeline(entryId);
     if (!timeline) return;
     this._busy[entryId] = "busy";
+    const started = performance.now();
+    const dropped = this._drag?.dropped ? this._drag : null;
     try {
       const result = await this._hass.callWS({
         type: `${API}evaluate`,
@@ -365,21 +435,22 @@ class LightTimelines extends HTMLElement {
         light: entryId === this._entry ? this._light || null : null,
       });
       this._evaluated[entryId] = { ...result, timeline: timeline.id };
-      this._problem = null;
+      if (entryId === this._entry) this._problem = null;
     } catch (err) {
-      this._problem = err.message;
+      if (entryId === this._entry) this._problem = err.message;
+    }
+    // Now the calculated chart has what was dropped.
+    if (dropped && this._drag === dropped) this._drag = null;
+    this._drawChart(entryId);
+    if (entryId === this._entry) this._drawTimes();
+    if (this._busy[entryId] === "again" && this._drag && !this._drag.dropped) {
+      const wait = CALCULATE_MS - (performance.now() - started);
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
     }
     const again = this._busy[entryId] === "again";
     this._busy[entryId] = null;
-    if (again) {
-      this._evaluate(entryId);
-      return;
-    }
-    this._drawChart(entryId);
-    if (entryId === this._entry) {
-      this._drawTimes();
-      if (this._preview && !this._playing) this._showOnLights();
-    }
+    if (again) this._evaluate(entryId);
+    else if (entryId === this._entry && this._preview && !this._playing) this._showOnLights();
   }
 
   // --- Rendering
@@ -387,11 +458,13 @@ class LightTimelines extends HTMLElement {
   _render() {
     const root = this.shadowRoot;
     const focused = root.activeElement?.dataset.f;
+    const handle = root.activeElement?.dataset.h;
     root.innerHTML = `<style>${STYLE}</style>${this._header()}<main>${this._body()}</main><dialog></dialog>`;
     if (focused) root.querySelector(`[data-f="${CSS.escape(focused)}"]`)?.focus();
     if (!this._profiles) return;
     this._renderStatus();
     this._drawCharts();
+    if (handle) root.querySelector(`[data-h="${CSS.escape(handle)}"]`)?.focus({ preventScroll: true });
     for (const id of this._entry ? [this._entry] : this._profiles.map((p) => p.entry_id)) {
       this._evaluate(id);
     }
@@ -457,28 +530,29 @@ class LightTimelines extends HTMLElement {
     return `<div class="card">${this._dateRow()}</div><div class="card">${rooms}</div>${this._togetherCard()}`;
   }
 
-  _find({ entry, timeline, keyframe }) {
+  _find({ entry, timeline, track, keyframe }) {
     return this._drafts[entry]?.timelines
       .find((t) => t.id === timeline)
-      ?.keyframes.find((k) => k.id === keyframe);
+      ?.[track]?.find((k) => k.id === keyframe);
   }
 
-  /** Keyframes of other profiles at the same moment. */
+  /** Keyframes of the same track of other profiles at the same moment. */
   _matches() {
     const { anchor } = this._find(this._group);
+    const { track } = this._group;
     const matches = [];
     for (const p of this._profiles) {
       const timeline = this._activeTimeline(p.entry_id);
       if (!timeline || p.entry_id === this._group.entry) continue;
-      for (const k of timeline.keyframes) {
-        if (isCurve(k)) continue;
+      for (const k of timeline[track]) {
+        if (isCurve(k) || k.anchor.type !== anchor.type) continue;
         const equal =
           anchor.type === "clock"
-            ? k.anchor.type === "clock" && Math.abs(k.anchor.minute - anchor.minute) < 1
-            : k.anchor.event === anchor.event && k.anchor.elevation === anchor.elevation;
-        if (equal) {
-          matches.push({ entry: p.entry_id, timeline: timeline.id, keyframe: k.id, name: p.name });
-        }
+            ? Math.abs(k.anchor.minute - anchor.minute) < 1
+            : anchor.type === "sun"
+              ? k.anchor.event === anchor.event && k.anchor.elevation === anchor.elevation
+              : k.anchor.track === anchor.track && k.anchor.id === anchor.id && k.anchor.moment === anchor.moment;
+        if (equal) matches.push({ entry: p.entry_id, timeline: timeline.id, track, keyframe: k.id, name: p.name });
       }
     }
     return matches;
@@ -488,15 +562,16 @@ class LightTimelines extends HTMLElement {
     if (!this._group || !this._find(this._group)) {
       return '<div class="card muted">Select a keyframe to change it here, together with the same moment in other rooms.</div>';
     }
+    const { track } = this._group;
     const matches = this._matches();
     const name = this._profiles.find((p) => p.entry_id === this._group.entry).name;
     const k = this._find(this._group);
     if (isCurve(k)) {
-      return `<div class="card"><h2>${esc(name)}: ${esc(this._describe(k))}</h2>
+      return `<div class="card"><h2>${esc(name)}: ${esc(this._describe(k, track))} <span class="muted">${track === "scenes" ? "Scene" : TRACKS[track].name}</span></h2>
         <button data-act="edit-group">Edit in the room</button></div>`;
     }
     return `<div class="card">
-      <h2>${esc(name)}: ${esc(this._describe(k))}</h2>
+      <h2>${esc(name)}: ${esc(this._describe(k, track))} <span class="muted">${track === "scenes" ? "Scene" : TRACKS[track].name}</span></h2>
       ${
         matches.length
           ? `<div class="row"><span class="label">Together with</span>${matches
@@ -510,13 +585,11 @@ class LightTimelines extends HTMLElement {
       <div class="row">
         <button data-act="shift" data-by="-15">15 min earlier</button>
         <button data-act="shift" data-by="15">15 min later</button>
-        <button data-act="dim" data-by="-5">Dimmer</button>
-        <button data-act="dim" data-by="5">Brighter</button>
-        <button data-act="warm" data-by="15">Warmer</button>
-        <button data-act="warm" data-by="-15">Cooler</button>
+        ${track === "brightness" ? '<button data-act="dim" data-by="-5">Dimmer</button><button data-act="dim" data-by="5">Brighter</button>' : ""}
+        ${track === "color" ? '<button data-act="warm" data-by="15">Warmer</button><button data-act="warm" data-by="-15">Cooler</button>' : ""}
       </div>
       <div class="row">
-        <button data-act="group-transition" data-kind="blend">Blend from the previous</button>
+        ${track === "scenes" ? "" : '<button data-act="group-transition" data-kind="blend">Blend from the previous</button>'}
         <button data-act="group-transition" data-kind="fade">Fade in the last 30 min</button>
         <span class="grow"></span>
         <button data-act="edit-group">Edit in the room</button>
@@ -534,28 +607,38 @@ class LightTimelines extends HTMLElement {
     this._render();
   }
 
-  _describe(k) {
+  _describe(k, track) {
     if (k.name) return k.name;
     if (isCurve(k)) return "Sun curve";
-    const a = k.anchor;
+    if (track === "scenes" && isScene(k)) return this._sceneName(k.look.entity_id);
+    return this._timeText(k.anchor);
+  }
+
+  /** The time of a point in words. */
+  _timeText(a) {
     if (a.type === "clock") return clock(a.minute);
-    const offset = a.offset
-      ? ` ${a.offset > 0 ? "+" : "−"}${Math.abs(Math.round(a.offset))} min`
-      : "";
-    return `${EVENTS[a.event]}${offset}`;
+    const offset = Math.round(a.offset) ? ` ${signed(a.offset)}` : "";
+    if (a.type === "sun") return `${EVENTS[a.event]}${offset}`;
+    if (a.moment) return `${MOMENTS[a.moment]}${offset}`;
+    const other = this._currentTimeline?.[a.track].find((k) => k.id === a.id);
+    // Not the whole chain of points.
+    const name = other && (other.name || (other.anchor.type === "point" ? "Another point" : this._describe(other, a.track)));
+    return `${name || "Another point"}${offset}`;
   }
 
   _profileView() {
-    this._selectCurve();
+    this._yearTrack = null; // Of the point that shows its time through the year.
     const draft = this._draft;
     if (!draft) {
       return `<div class="card">
         <p>These lights follow the sun curve of their Adaptive Lighting settings. A new timeline
-        does exactly the same. You can then change the curve here, or add your own moments.</p>
+        does exactly the same. You can then change the curves here, or add your own points.</p>
         <button class="on" data-act="import" data-entry="${esc(this._entry)}">Create timeline</button>
         <div class="row" data-status="${esc(this._entry)}"></div></div>`;
     }
     const timeline = this._currentTimeline;
+    const curves = Object.keys(TRACKS).some((track) => timeline[track].some(isCurve));
+    const scene = this._current("scenes");
     return `
       <div class="card">
         <div class="row">
@@ -584,7 +667,7 @@ class LightTimelines extends HTMLElement {
               `<button class="day ${timeline.days.includes(i) ? "on" : ""}" data-act="day" data-day="${i}" aria-pressed="${timeline.days.includes(i)}">${day}</button>`,
           ).join("")}
           <span class="grow"></span>
-          ${this._onlyCurve(timeline) ? "" : '<button data-act="start-over" title="One sun curve with the settings of the profile">Start over with the sun curve</button>'}
+          ${this._pristine(timeline) ? "" : '<button data-act="start-over" title="Two sun curves with the settings of the profile">Start over like the profile</button>'}
           <button class="danger" data-act="delete-timeline">${draft.timelines.length > 1 ? "Delete" : "Delete timeline"}</button>
         </div>
         <div class="row" data-status="${esc(this._entry)}"></div>
@@ -599,186 +682,331 @@ class LightTimelines extends HTMLElement {
         }<span class="grow"></span>
           <button data-act="show" class="${this._preview && !this._playing ? "on" : ""}">${this._preview && !this._playing ? "Stop showing" : "Show on lights"}</button>
           <button data-act="play" class="${this._playing ? "on" : ""}">${this._playing ? "Stop" : "Play day on lights"}</button>
-          <button data-act="add-keyframe">Add keyframe</button>
         </div>
+        <div class="row"><span class="muted">Add</span>
+          <button data-act="add" data-list="brightness">Brightness</button>
+          <button data-act="add" data-list="color">Temperature</button>
+          <button data-act="add" data-list="scenes">Scene</button></div>
         <div class="chart row" data-chart="${esc(this._entry)}"></div>
-        <div class="moments muted" data-moments></div>
+        <div data-moments></div>
         <div class="muted" data-notes></div>
       </div>
-      ${this._currentKeyframe ? this._keyframeView() : '<div class="card muted">Select a keyframe in the chart, or add one. Double-click an empty spot to add one there.</div>'}`;
+      ${scene ? `<div class="card" data-track="scenes">${this._keyframeView("scenes", scene)}</div>` : ""}
+      <div class="columns">${Object.keys(TRACKS)
+        .map((track) => this._trackView(track))
+        .join("")}</div>
+      ${curves ? `<div class="card">${this._sharedView()}</div>` : ""}`;
   }
 
-  _keyframeView() {
-    const k = this._currentKeyframe;
+  /** The panel of a track: its selected point, or its sun curve. */
+  _trackView(track) {
+    const timeline = this._currentTimeline;
+    const current = this._current(track);
+    const curve = this._curveOf(track);
+    const only = this._onlyCurve(timeline, track);
+    const moment = this._active?.track === track ? this._active.moment : null;
+    const { name } = TRACKS[track];
+    return `<div class="card track" data-track="${track}">
+      <div class="row"><h2 class="grow" style="margin:0">${name}</h2>
+        ${only ? "" : `<button data-act="track-curve" title="Replaces the points of this track">Sun curve all day</button>`}</div>
+      ${moment && curve ? this._momentView(track, curve, moment) : ""}
+      ${
+        current && !only
+          ? this._keyframeView(track, current)
+          : curve
+            ? this._curveView(track, curve)
+            : `<p class="muted">Select a point of the ${name.toLowerCase()} in the chart, or double-click an empty spot to add one.</p>`
+      }</div>`;
+  }
+
+  _momentOf(track, id, kind) {
+    return this._evaluated[this._entry]?.tracks[track].moments.find((m) => m.keyframe === id && m.kind === kind);
+  }
+
+  /** A selected moment of the sun curve: what decides about its time and level. */
+  _momentView(track, k, kind) {
+    const moment = this._momentOf(track, k.id, kind);
+    if (!moment) return "";
+    const { option, level } = moment;
+    const get = (key) => this._curveValue(k, key);
+    const unit = TRACKS[track];
+    const event = /^(min_|max_)?(sunrise|sunset)_/.exec(option || "")?.[2];
+    let time;
+    if (event) {
+      const fixed = get(`${event}_time`) !== null;
+      time = `<span class="seg">
+          <button data-act="curve-time" data-event="${event}" data-kind="clock" class="${fixed ? "on" : ""}">Clock</button>
+          <button data-act="curve-time" data-event="${event}" data-kind="sun" class="${fixed ? "" : "on"}">Real ${event}</button></span>
+        ${fixed ? `<input type="time" data-f="curve:${event}_time:time" aria-label="Time" value="${get(`${event}_time`).slice(0, 5)}">` : this._offsetFields(k, `${event}_offset`, `the real ${event}`)}
+        ${/^m/.test(option) ? `<span class="muted">now held at ${clock(moment.minute)} by “${option.startsWith("min") ? "not before" : "not after"}”</span>` : ""}`;
+    } else if (option === "evening_offset") {
+      time = this._offsetFields(k, option, "the real sunset");
+    } else if (option) {
+      time = `<label><input type="number" data-f="curve:${option}:minutes" aria-label="Minutes" min="0" max="720" step="5" value="${Math.round(get(option) / 6) / 10}"> min ${MOMENT_TIMES[kind]}</label>`;
+    } else {
+      time = `<span class="muted">${kind === "noon" ? "Halfway sunrise and sunset" : "When the brightness has finished dimming"}</span>`;
+    }
+    const value = level
+      ? `<div class="row"><span class="label">Level</span><div class="fields"><label><input type="number" data-f="curve:${level}:number" aria-label="Level" min="${unit.low}" max="${unit.high}" step="${unit.step}" value="${get(level)}"> ${unit.unit}</label></div></div>`
+      : "";
+    return `<div class="point"><div class="row"><strong class="grow">${esc(MOMENTS[kind])}</strong><span class="muted">${clock(moment.minute)} on this day</span></div>
+      <div class="row"><span class="label">Time</span><div class="fields">${time}</div></div>${value}
+      ${
+        this._onlyCurve(this._currentTimeline, track)
+          ? `<div class="row"><span class="muted grow">This is a point of the sun curve. With own points, each can depend on the clock, the sun or another point.</span>
+             <button data-act="own-points">Turn into own points…</button></div>`
+          : ""
+      }</div>`;
+  }
+
+  /** What the time of a point depends on. */
+  _timeView(list, k) {
     const a = k.anchor;
-    const sun = a.type === "sun";
-    const t = k.transition;
-    const fade = t.type === "fade";
-    const height = sun && (a.event === "rising" || a.event === "setting");
-    // One curve for the whole day has no moment or transition of its own.
-    if (this._onlyCurve(this._currentTimeline)) return `<div class="card">${this._curveView(k)}</div>`;
+    const main = ["sunrise", "sunset"];
+    const kind = a.type === "sun" ? a.event : a.type;
+    const more = Object.keys(EVENTS).filter((event) => !main.includes(event));
+    const button = (id, label) => `<button data-act="anchor" data-kind="${id}" class="${kind === id ? "on" : ""}" aria-pressed="${kind === id}">${label}</button>`;
+    const height = kind === "rising" || kind === "setting";
     const limit = (key, label) =>
       `<label>${label} <input type="time" data-f="${key}" value="${a[key] === null ? "" : clock(a[key])}"></label>`;
-    return `<div class="columns">
-      <div class="card">
-        <div class="row">
-          <input type="text" class="grow" data-f="name" aria-label="Name of the keyframe" maxlength="64" placeholder="${esc(this._describe({ ...k, name: "" }))}" value="${esc(k.name)}">
-          <button data-act="copy-keyframe">Copy</button>
-          <button class="danger" data-act="delete-keyframe" ${this._currentTimeline.keyframes.length > 1 ? "" : "disabled"}>Delete</button>
-        </div>
-        <div class="row"><span class="label">Moment</span>
-          <span class="seg">
-            <button data-act="anchor" data-kind="clock" class="${sun ? "" : "on"}">Clock</button>
-            <button data-act="anchor" data-kind="sun" class="${sun ? "on" : ""}">Sun</button>
-          </span>
-          ${sun ? "" : `<input type="time" data-f="minute" aria-label="Time" value="${clock(a.minute)}">`}
-          <span class="muted" data-time></span>
-        </div>
-        ${
-          sun
-            ? `<div class="row"><span class="label">Follows</span>
-                <select data-f="event" aria-label="Sun event">${Object.entries(EVENTS)
-                  .map(([id, name]) => `<option value="${id}" ${id === a.event ? "selected" : ""}>${name}</option>`)
-                  .join("")}</select>
-                ${height ? `<input type="number" data-f="elevation" aria-label="Height in degrees" min="-18" max="60" step="0.5" value="${a.elevation}">°` : ""}
-              </div>
-              <div class="row"><span class="label">Offset</span>
-                <input type="number" data-f="offset" aria-label="Offset in minutes" min="-720" max="720" step="5" value="${Math.round(a.offset)}"> min
-              </div>
+    const offset = `<input type="number" data-f="offset" aria-label="Minutes" min="0" max="720" step="5" value="${Math.abs(Math.round(a.offset))}"> min
+      <select data-f="side" aria-label="Before or after"><option value="-1">before</option><option value="1" ${a.offset >= 0 ? "selected" : ""}>after</option></select>`;
+    const year = a.type === "sun" && this._active?.track === list;
+    if (year) this._yearTrack = list;
+    const waiting = this._dependents(list, k.id).length;
+    return `<div class="row"><span class="label">Depends on</span>
+        <span class="seg">${button("clock", "Clock")}${button("sunrise", "Sunrise")}${button("sunset", "Sunset")}${button("point", "Point")}</span>
+        <select data-f="event" aria-label="Other sun events"><option value="">More…</option>${more
+          .map((id) => `<option value="${id}" ${id === kind ? "selected" : ""}>${EVENTS[id]}</option>`)
+          .join("")}</select></div>
+      <div class="row"><span class="label">Time</span><div class="fields">${
+        a.type === "clock"
+          ? `<input type="time" data-f="minute" aria-label="Time" value="${clock(a.minute)}">`
+          : a.type === "sun"
+            ? `<span>${offset} ${EVENTS[a.event].toLowerCase()}</span>${height ? `<label>at <input type="number" data-f="elevation" aria-label="Height in degrees" min="-18" max="60" step="0.5" value="${a.elevation}">°</label>` : ""}`
+            : `<span>${offset}</span><select data-f="target" aria-label="The point it depends on">${this._targetOptions(list, k)}</select>`
+      }<span class="muted" data-time="${list}"></span></div></div>
+      ${waiting ? `<div class="row muted">${waiting === 1 ? "1 point depends" : `${waiting} points depend`} on this one and will move along.</div>` : ""}
+      ${
+        a.type === "sun"
+          ? `<details ${this._moreTime ? "open" : ""}><summary data-act="more-time">Seasons and limits</summary>
               <div class="row"><span class="label">Seasons</span>
                 <input type="range" data-f="follow" aria-label="How much the time changes with the seasons" min="0" max="100" step="5" value="${a.follow}">
                 <span class="value" data-out="follow">${a.follow}%</span></div>
               <div class="row"><span class="label">Limits</span>
                 ${limit("earliest", "Not before")} ${limit("latest", "Not after")}</div>
-              <div class="row"><div class="grow" data-year></div></div>`
-            : ""
+              ${year ? '<div class="row"><div class="grow" data-year></div></div>' : ""}</details>`
+          : ""
+      }`;
+  }
+
+  /** The points that a point can depend on: not those that depend on it. */
+  _targets(list, k) {
+    const day = this._evaluated[this._entry];
+    const timeline = this._currentTimeline;
+    if (!day) return [];
+    const refused = new Set([`${list}/${k.id}`]);
+    for (let size = 0; size !== refused.size; ) {
+      size = refused.size;
+      for (const track of LISTS) {
+        for (const other of timeline[track]) {
+          const a = other.anchor;
+          if (a.type === "point" && !a.moment && refused.has(`${a.track}/${a.id}`)) refused.add(`${track}/${other.id}`);
         }
-        <div class="row"><span class="label">Transition</span>
-          <span class="seg">
-            <button data-act="transition" data-kind="blend" class="${fade ? "" : "on"}" ${isScene(k) ? "disabled" : ""}>Blend</button>
-            <button data-act="transition" data-kind="fade" class="${fade ? "on" : ""}">Fade</button>
-          </span>
-          ${
-            fade
-              ? `<label>in the last <input type="number" data-f="minutes" min="0" max="100" step="1" value="${t.minutes}"> min</label>`
-              : '<span class="muted">gradually from the previous keyframe (at most 30 min after a scene or the sun curve)</span>'
-          }
-        </div>
-        ${
-          isScene(k)
-            ? ""
-            : `<div class="row"><span class="label">Pace</span><select data-f="easing" aria-label="Pace of the transition">${Object.entries(
-                EASINGS,
-              )
-                .map(([id, name]) => `<option value="${id}" ${id === t.easing ? "selected" : ""}>${name}</option>`)
-                .join("")}</select></div>`
-        }
-        <label class="row"><input type="checkbox" data-f="auto_on" ${k.auto_on ? "checked" : ""}>
-          Turn on the lights when this starts</label>
+      }
+    }
+    return LISTS.flatMap((track) => {
+      const { keyframes, moments } = day.tracks[track === "scenes" ? "brightness" : track];
+      const own = timeline[track]
+        .filter((other) => !refused.has(`${track}/${other.id}`) && !(isCurve(other) && this._onlyCurve(timeline, track)))
+        .map((other) => ({
+          track,
+          id: other.id,
+          moment: null,
+          name: this._describe(other, track),
+          minute: keyframes.find((item) => item.id === other.id && item.scene === isScene(other))?.minute,
+        }));
+      const curve = track === "scenes" ? [] : moments.map((m) => ({ track, id: m.keyframe, moment: m.kind, name: MOMENTS[m.kind], minute: m.minute }));
+      return [...own, ...curve].filter((item) => item.minute !== undefined).sort((x, y) => x.minute - y.minute);
+    });
+  }
+
+  _targetOptions(list, k) {
+    const a = k.anchor;
+    const targets = this._targets(list, k);
+    return LISTS.map((track) => {
+      const options = targets
+        .filter((t) => t.track === track)
+        .map((t) => {
+          const chosen = a.type === "point" && a.track === track && a.id === t.id && a.moment === t.moment;
+          return `<option value="${esc(JSON.stringify([track, t.id, t.moment]))}" ${chosen ? "selected" : ""}>${clock(t.minute)} ${esc(t.name)}</option>`;
+        })
+        .join("");
+      return options && `<optgroup label="${track === "scenes" ? "Scenes" : TRACKS[track].name}">${options}</optgroup>`;
+    }).join("");
+  }
+
+  _keyframeView(list, k) {
+    const t = k.transition;
+    const fade = t.type === "fade";
+    const scene = isScene(k);
+    const last = !scene && this._currentTimeline[list].length === 1;
+    return `<div class="row">
+        <input type="text" class="grow" data-f="name" aria-label="Name of the point" maxlength="64" placeholder="${esc(this._describe({ ...k, name: "" }, list))}" value="${esc(k.name)}">
+        <button data-act="copy-keyframe">Copy</button>
+        <button class="danger" data-act="delete-keyframe" ${last ? "disabled" : ""}>Delete</button>
       </div>
-      <div class="card">
-        <div class="row"><span class="label">Lights show</span>
-          <span class="seg">
-            <button data-act="look" data-kind="light" class="${isLight(k) ? "on" : ""}">Own values</button>
-            <button data-act="look" data-kind="scene" class="${isScene(k) ? "on" : ""}">Scene</button>
-            <button data-act="look" data-kind="sun" class="${isCurve(k) ? "on" : ""}">Sun curve</button>
-          </span></div>
-        ${isScene(k) ? this._sceneView(k) : isCurve(k) ? this._curveView(k) : this._lightsView(k)}
-      </div></div>`;
+      ${this._timeView(list, k)}
+      ${
+        scene
+          ? this._sceneView(k)
+          : `<div class="row"><span class="label">Shows</span><span class="seg">
+              <button data-act="look" data-kind="value" class="${isValue(k) ? "on" : ""}">Own value</button>
+              <button data-act="look" data-kind="sun" class="${isCurve(k) ? "on" : ""}">Sun curve</button></span></div>
+            ${isValue(k) ? this._valueView(list, k) : ""}`
+      }
+      <div class="row"><span class="label">Transition</span>
+        ${
+          scene
+            ? ""
+            : `<span class="seg">
+                <button data-act="transition" data-kind="blend" class="${fade ? "" : "on"}">Blend</button>
+                <button data-act="transition" data-kind="fade" class="${fade ? "on" : ""}">Fade</button></span>`
+        }
+        ${
+          fade
+            ? `<label>in the last <input type="number" data-f="minutes" min="0" max="100" step="1" value="${t.minutes}"> min</label>`
+            : '<span class="muted">gradually from the previous point (at most 30 min after a scene or the sun curve)</span>'
+        }
+      </div>
+      ${
+        scene
+          ? ""
+          : `<div class="row"><span class="label">Pace</span><select data-f="easing" aria-label="Pace of the transition">${Object.entries(
+              EASINGS,
+            )
+              .map(([id, name]) => `<option value="${id}" ${id === t.easing ? "selected" : ""}>${name}</option>`)
+              .join("")}</select></div>`
+      }
+      <label class="row"><input type="checkbox" data-f="auto_on" ${k.auto_on ? "checked" : ""}>
+        Turn on the lights when this starts</label>
+      ${isCurve(k) ? this._curveView(list, k) : ""}`;
   }
 
-  /** A setting of the sun curve: its own value, or that of the profile. */
+  /** A setting of a sun curve: its own value, that of the timeline or of the profile. */
   _curveValue(k, key) {
-    return key in k.look.settings ? k.look.settings[key] : this._profile.curve[key];
+    if (k && key in k.look.settings) return k.look.settings[key];
+    const { sun } = this._currentTimeline;
+    return key in sun ? sun[key] : this._profile.curve[key];
   }
 
-  /** Change a setting of the sun curve; the value of the profile isn't kept. */
+  /** Change a setting of a sun curve; the value of the profile isn't kept. */
   _setCurve(k, key, value) {
-    if (same(value, this._profile.curve[key])) delete k.look.settings[key];
-    else k.look.settings[key] = value;
+    const shared = SHARED.includes(key) && !(k && key in k.look.settings);
+    const settings = shared ? this._currentTimeline.sun : k.look.settings;
+    if (same(value, this._profile.curve[key])) delete settings[key];
+    else settings[key] = value;
   }
 
-  _curveView(k) {
-    const get = (key) => this._curveValue(k, key);
-    const changed = Object.keys(k.look.settings).length;
-    const number = (key, label, unit, { min = 0, max = 100, step = 1 } = {}) =>
-      `<label>${label} <input type="number" data-f="curve:${key}:number" min="${min}" max="${max}" step="${step}" value="${get(key)}"> ${unit}</label>`;
-    const minutes = (key, label, after = "min") =>
-      `<label>${label} <input type="number" data-f="curve:${key}:minutes" min="0" max="720" step="5" value="${Math.round(get(key) / 6) / 10}"> ${after}</label>`;
-    const time = (key, label) =>
-      `<label>${label} <input type="time" data-f="curve:${key}:time" value="${(get(key) || "").slice(0, 5)}"></label>`;
-    const choice = (key, options, label) =>
-      `<select data-f="curve:${key}:choice" aria-label="${label}">${options
-        .map(([value, name]) => `<option value="${esc(value)}" ${String(get(key) ?? "") === value ? "selected" : ""}>${esc(name)}</option>`)
-        .join("")}</select>`;
-    const offset = (key, event) =>
-      `<label>Starts <input type="number" data-f="curve:${key}:offset" min="0" max="720" step="5" value="${Math.abs(Math.round(get(key) / 6) / 10)}"> min</label>
+  _offsetFields(k, key, event) {
+    const value = this._curveValue(k, key);
+    return `<label><input type="number" data-f="curve:${key}:offset" aria-label="Minutes" min="0" max="720" step="5" value="${Math.abs(Math.round(value / 6) / 10)}"> min</label>
        <select data-f="curve:${key}:side" aria-label="Before or after ${event}">
-         <option value="-1">before ${event}</option><option value="1" ${get(key) > 0 ? "selected" : ""}>after ${event}</option></select>`;
-    const row = (label, keys, content) =>
-      `<div class="setting ${keys.some((key) => key in k.look.settings) ? "changed" : ""}"><span class="label">${label}</span><div class="fields">${content}</div></div>`;
-    const percent = { min: 1 };
-    const kelvin = { min: 1000, max: 10000, step: 50 };
-    const night = get("transition_until_sleep");
-    const scenes = this._sceneOptions(get("sleep_mode_scene"));
-    const evening = get("evening_brightness") > 0 || get("evening_color_temp") > 0;
-    const ramp = get("brightness_mode") !== "default";
-    const late = get("transition_until_sleep_after_ramp");
-    return `<div class="row"><h2 class="grow" style="margin:0">Sun curve</h2>
-        <button data-act="curve-reset" ${changed ? "" : "disabled"}>Use the profile’s settings</button></div>
-      <p class="muted">${
-        changed
-          ? `Differs from the settings of the profile at the marked places.`
-          : "Does exactly what the settings of the profile say."
-      }</p>
-      ${row("Brightness", ["min_brightness", "max_brightness"], number("min_brightness", "Lowest", "%", percent) + number("max_brightness", "Highest", "%", percent))}
-      ${row("Color", ["min_color_temp", "max_color_temp"], number("min_color_temp", "Warmest", "K", kelvin) + number("max_color_temp", "Coolest", "K", kelvin))}
+         <option value="-1">before ${event}</option><option value="1" ${value > 0 ? "selected" : ""}>after ${event}</option></select>`;
+  }
+
+  /** The controls for the settings of a sun curve. */
+  _settingFields(k) {
+    const get = (key) => this._curveValue(k, key);
+    const settings = k ? k.look.settings : this._currentTimeline.sun;
+    return {
+      get,
+      number: (key, label, unit, { min = 0, max = 100, step = 1 } = {}) =>
+        `<label>${label} <input type="number" data-f="curve:${key}:number" min="${min}" max="${max}" step="${step}" value="${get(key)}"> ${unit}</label>`,
+      minutes: (key, label, after = "min") =>
+        `<label>${label} <input type="number" data-f="curve:${key}:minutes" min="0" max="720" step="5" value="${Math.round(get(key) / 6) / 10}"> ${after}</label>`,
+      time: (key, label) =>
+        `<label>${label} <input type="time" data-f="curve:${key}:time" value="${(get(key) || "").slice(0, 5)}"></label>`,
+      choice: (key, options, label) =>
+        `<select data-f="curve:${key}:choice" aria-label="${label}">${options
+          .map(([value, name]) => `<option value="${esc(value)}" ${String(get(key) ?? "") === value ? "selected" : ""}>${esc(name)}</option>`)
+          .join("")}</select>`,
+      row: (label, keys, content) =>
+        `<div class="setting ${keys.some((key) => key in settings) ? "changed" : ""}"><span class="label">${label}</span><div class="fields">${content}</div></div>`,
+    };
+  }
+
+  _curveHead(title, scope, changed) {
+    return `<div class="row"><strong class="grow">${title}</strong>
+        <button data-act="curve-reset" data-scope="${scope}" ${changed ? "" : "disabled"}>Use the profile’s settings</button></div>
+      <p class="muted">${changed ? "Differs from the settings of the profile at the marked places." : "Does exactly what the settings of the profile say."}</p>`;
+  }
+
+  /** The settings of the sun curve that only matter for one track. */
+  _curveView(track, k) {
+    const { get, number, minutes, choice, row } = this._settingFields(k);
+    const bright = track === "brightness";
+    const mode = bright ? "brightness_mode" : "color_temp_mode";
+    const [low, high, evening] = bright
+      ? ["min_brightness", "max_brightness", "evening_brightness"]
+      : ["min_color_temp", "max_color_temp", "evening_color_temp"];
+    const range = bright ? { min: 1 } : { min: 1000, max: 10000, step: 50 };
+    const unit = bright ? "%" : "K";
+    const ramp = get(mode) !== "default";
+    const late = get("transition_until_sleep") && get("transition_until_sleep_after_ramp");
+    const own = Object.keys(k.look.settings).filter((key) => SHARED.includes(key));
+    return `${this._curveHead("Sun curve", "track", Object.keys(k.look.settings).length)}
+      ${row(bright ? "Brightness" : "Color", [low, high], number(low, bright ? "Lowest" : "Warmest", unit, range) + number(high, bright ? "Highest" : "Coolest", unit, range))}
       ${row(
         "Shape",
-        ["brightness_mode", "brightness_mode_time_light", "brightness_mode_time_dark"],
-        choice("brightness_mode", Object.entries(MODES), "Shape of the brightness") +
-          (ramp ? minutes("brightness_mode_time_light", "From", "min before sunset") : "") +
-          (ramp || (night && late)
-            ? minutes("brightness_mode_time_dark", ramp ? "to" : "Dimming takes", ramp ? "min after" : "min after sunset")
+        [mode, `${mode}_time_light`, `${mode}_time_dark`],
+        choice(mode, Object.entries(bright ? MODES : COLOR_MODES), "Shape") +
+          (ramp ? minutes(`${mode}_time_light`, "From", "min before sunset") : "") +
+          (ramp || (bright && late)
+            ? minutes(`${mode}_time_dark`, ramp ? "to" : "Dimming takes", ramp ? "min after" : "min after sunset")
             : ""),
       )}
-      ${row("Sunset", ["min_sunset_time", "max_sunset_time"], time("min_sunset_time", "Not before") + time("max_sunset_time", "Not after"))}
+      ${bright && late ? '<p class="muted">The night starts for both when this dimming is finished.</p>' : ""}
       ${row(
         "Evening",
-        ["evening_brightness", "evening_color_temp", "evening_offset", "evening_duration"],
-        number("evening_brightness", "Brightness", "% (0: off)") +
-          number("evening_color_temp", "Color", "K (0: off)", { min: 0, max: 10000, step: 50 }) +
-          (evening ? offset("evening_offset", "the real sunset") + minutes("evening_duration", "Takes") : ""),
+        [evening, "evening_offset", "evening_duration"],
+        number(evening, bright ? "Brightness" : "Color", `${unit} (0: off)`, { ...range, min: 0 }) +
+          (get(evening) > 0
+            ? `<span class="keep">Starts ${this._offsetFields(k, "evening_offset", "the real sunset")}</span>${minutes("evening_duration", "Takes")}`
+            : ""),
       )}
+      ${
+        own.length
+          ? `<div class="row"><span class="muted grow">This curve has its own sunrise, sunset or night, next to those of the timeline.</span>
+             <button data-act="share-settings">Use those of the timeline</button></div>`
+          : ""
+      }`;
+  }
+
+  /** The settings that the sun curves of both tracks share. */
+  _sharedView() {
+    const { get, minutes, time, choice, row } = this._settingFields(null);
+    const night = get("transition_until_sleep");
+    const move = (event) =>
+      this._offsetFields(null, `${event}_offset`, `the real ${event}`);
+    return `${this._curveHead('Sunset, sunrise and night <span class="muted">for the sun curves of both</span>', "shared", Object.keys(this._currentTimeline.sun).length)}
+      ${row("Sunset", ["min_sunset_time", "max_sunset_time"], time("min_sunset_time", "Not before") + time("max_sunset_time", "Not after"))}
       ${row(
         "Night",
         ["transition_until_sleep", "transition_until_sleep_after_ramp", "sleep_mode_scene", "sleep_mode_scene_transition"],
         choice("transition_until_sleep", [["false", "Stay at the lowest values"], ["true", "Start a scene, or go toward the sleep settings"]], "At night") +
           (night
             ? `<select data-f="curve:sleep_mode_scene:choice" aria-label="Scene at night">
-                <option value="">No scene: the sleep settings</option>${scenes}</select>` +
-              choice("transition_until_sleep_after_ramp", [["false", "From sunset"], ["true", "When dimming is finished"]], "Start of the night") +
+                <option value="">No scene: the sleep settings</option>${this._sceneOptions(get("sleep_mode_scene"))}</select>` +
+              choice("transition_until_sleep_after_ramp", [["false", "From sunset"], ["true", "When the brightness has finished dimming"]], "Start of the night") +
               (get("sleep_mode_scene") ? minutes("sleep_mode_scene_transition", "Fades in during") : "")
             : ""),
       )}
-      <details ${this._more ? "open" : ""}><summary data-act="more">More: sunrise, fixed times, shape of the color</summary>
+      <details ${this._more ? "open" : ""}><summary data-act="more">More: sunrise and fixed times</summary>
       ${row("Sunrise", ["min_sunrise_time", "max_sunrise_time"], time("min_sunrise_time", "Not before") + time("max_sunrise_time", "Not after"))}
       ${row("Fixed times", ["sunrise_time", "sunset_time"], time("sunrise_time", "Sunrise") + time("sunset_time", "Sunset"))}
-      ${row(
-        "Move",
-        ["sunrise_offset", "sunset_offset"],
-        ["sunrise", "sunset"]
-          .map((event) => offset(`${event}_offset`, `the real ${event}`).replace("Starts", event === "sunrise" ? "Sunrise" : "Sunset"))
-          .join(""),
-      )}
-      ${row(
-        "Shape of the color",
-        ["color_temp_mode", "color_temp_mode_time_light", "color_temp_mode_time_dark"],
-        choice("color_temp_mode", Object.entries(COLOR_MODES), "Shape of the color") +
-          (get("color_temp_mode") === "default"
-            ? ""
-            : minutes("color_temp_mode_time_light", "From", "min before sunset") + minutes("color_temp_mode_time_dark", "to", "min after")),
-      )}
+      ${row("Sunrise moves", ["sunrise_offset"], move("sunrise"))}
+      ${row("Sunset moves", ["sunset_offset"], move("sunset"))}
       </details>`;
   }
 
@@ -800,51 +1028,46 @@ class LightTimelines extends HTMLElement {
   _sceneView(k) {
     return `<div class="row"><span class="label">Scene</span>
         <select class="grow" data-f="scene" aria-label="Scene or script">${this._sceneOptions(k.look.entity_id)}</select></div>
-      <p class="muted">The lights keep this scene until the next keyframe. Lights that are off stay off and get
-      the scene when they turn on. Manually controlled lights are left alone.</p>`;
+      <p class="muted">A scene sets the brightness and the color. It stays until the next point of one of them; the other
+      then keeps what the scene showed. Lights that are off stay off and get the scene when they turn on. Manually
+      controlled lights are left alone.</p>`;
   }
 
-  _lightsView(k) {
-    const lights = this._profile.lights;
-    const row = (id, name, values, own) => {
-      const kelvin = values.color.kelvin;
-      const key = id || "all";
-      return `<div class="light">
-        <div class="row"><strong class="grow">${esc(name)}</strong>
-          ${
-            id
-              ? `<label class="row"><input type="checkbox" data-own="${esc(id)}" ${own ? "checked" : ""}>Own setting</label>`
-              : ""
-          }</div>
+  /** The value of a point, for all lights and for single ones. */
+  _valueView(track, k) {
+    const { lights } = this._profile;
+    const { name: what } = TRACKS[track];
+    const control = (key, name, value) => {
+      const id = esc(key);
+      if (track === "brightness") {
+        return `<div class="row"><input type="range" min="1" max="100" data-f="slide:${id}" aria-label="${what} of ${esc(name)}" value="${value}">
+          <input type="number" min="1" max="100" step="1" data-f="value:${id}" aria-label="${what} of ${esc(name)}" value="${Math.round(value * 10) / 10}"> %</div>`;
+      }
+      const { kelvin } = value;
+      return `<div class="row"><span class="seg">
+          <button data-act="color" data-light="${id}" data-kind="kelvin" class="${kelvin ? "on" : ""}">White</button>
+          <button data-act="color" data-light="${id}" data-kind="rgb" class="${kelvin ? "" : "on"}">Color</button></span>
         ${
-          id && !own
-            ? ""
-            : `<div class="row"><span class="label">Brightness</span>
-                <input type="range" min="1" max="100" data-f="brightness:${esc(key)}" aria-label="Brightness of ${esc(name)}" value="${values.brightness}">
-                <span class="value" data-out="brightness:${esc(key)}">${Math.round(values.brightness)}%</span></div>
-              <div class="row"><span class="seg">
-                  <button data-act="color" data-light="${esc(key)}" data-kind="kelvin" class="${kelvin ? "on" : ""}">White</button>
-                  <button data-act="color" data-light="${esc(key)}" data-kind="rgb" class="${kelvin ? "" : "on"}">Color</button></span>
-                ${
-                  kelvin
-                    ? `<input class="temp" type="range" min="1000" max="6500" step="50" data-f="kelvin:${esc(key)}" aria-label="Color temperature of ${esc(name)}" value="${kelvin}">
-                       <span class="value" data-out="kelvin:${esc(key)}">${kelvin} K</span>`
-                    : `<input type="color" data-f="rgb:${esc(key)}" aria-label="Color of ${esc(name)}" value="${toHex(values.color.rgb)}">`
-                }</div>`
+          kelvin
+            ? `<input class="temp" type="range" min="1000" max="6500" step="50" data-f="slide:${id}" aria-label="${what} of ${esc(name)}" value="${kelvin}">
+               <input type="number" min="1000" max="10000" step="50" data-f="value:${id}" aria-label="${what} of ${esc(name)}" value="${kelvin}"> K`
+            : `<input type="color" data-f="rgb:${id}" aria-label="Color of ${esc(name)}" value="${toHex(value.rgb)}">`
         }</div>`;
     };
-    return `<div class="lights">${
-      row(null, lights.length > 1 ? "All lights" : this._lightName(lights[0]), k.look, true) +
-      (lights.length > 1
-        ? lights
-            .map((id) => row(id, this._lightName(id), k.look.lights[id] || k.look, id in k.look.lights))
-            .join("")
-        : "")
-    }</div>${
-      this._currentTimeline.keyframes.some(isCurve)
-        ? '<p class="muted">The lights keep this until the next keyframe. To go back to the sun curve sooner, add a keyframe and choose Sun curve there.</p>'
-        : ""
-    }`;
+    return `<div class="lights">
+      <div class="light"><strong>${esc(lights.length > 1 ? "All lights" : this._lightName(lights[0]))}</strong>
+        ${control("all", lights.length > 1 ? "all lights" : this._lightName(lights[0]), k.look[track])}</div>
+      ${
+        lights.length > 1
+          ? lights
+              .map(
+                (id) => `<div class="light"><div class="row"><span class="grow">${esc(this._lightName(id))}</span>
+                  <label class="row"><input type="checkbox" data-own="${esc(id)}" ${id in k.look.lights ? "checked" : ""}>Own value</label></div>
+                  ${id in k.look.lights ? control(id, this._lightName(id), k.look.lights[id]) : ""}</div>`,
+              )
+              .join("")
+          : ""
+      }</div>`;
   }
 
   _lightName(id) {
@@ -895,163 +1118,344 @@ class LightTimelines extends HTMLElement {
   _drawChart(entryId) {
     const element = this.shadowRoot.querySelector(`[data-chart="${CSS.escape(entryId)}"]`);
     const day = this._evaluated[entryId];
-    if (!element || !day) return;
-    const big = entryId === this._entry;
-    const timeline = this._drafts[entryId]?.timelines.find((t) => t.id === day.timeline);
-    if (!timeline) return;
+    const timeline = day && this._drafts[entryId]?.timelines.find((t) => t.id === day.timeline);
+    if (!element || !timeline) return;
+    const focused = this.shadowRoot.activeElement?.dataset.h;
     const width = element.clientWidth || 600;
-    const height = big ? 260 : 34;
-    const left = big ? 34 : 6;
-    const right = big ? 12 : 6;
-    const labels = big && width >= 700 && day.moments.length;
-    const top = big ? (labels ? 52 : 22) : 2;
-    const bottom = big ? height - 24 : height - 2;
+    const big = entryId === this._entry;
+    const chart = big ? this._bigChart(day, timeline, width) : this._strip(entryId, day, timeline, width);
+    // The browser ends a touch when the pressed element goes, so that one stays, unseen.
+    const pressed = element.querySelector("svg.pressed");
+    if (pressed) {
+      for (const child of [...element.children]) if (child !== pressed) child.remove();
+      element.insertAdjacentHTML("afterbegin", chart);
+    } else {
+      element.innerHTML = chart;
+    }
+    if (big && this._drag) this._placeDrag();
+    if (focused) element.querySelector(`[data-h="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+  }
+
+  /** The day of a room in one bar, for the whole house. */
+  _strip(entryId, day, timeline, width) {
+    const height = 40;
+    const x = (minute) => 8 + (minute / 1440) * (width - 16);
+    const { samples } = day;
+    const clip = esc(`clip-${entryId}`);
+    const out = [
+      `<clipPath id="${clip}"><rect x="8" y="2" width="${width - 16}" height="36" rx="8"/></clipPath>
+       <rect x="8" y="2" width="${width - 16}" height="36" rx="8" fill="#26221d"/><g shape-rendering="crispEdges" clip-path="url(#${clip})">`,
+    ];
+    samples.forEach((a, i) => {
+      const end = samples[i + 1]?.minute ?? 1440;
+      const opacity = a.scene ? 0.55 : 0.15 + (0.85 * a.brightness) / 100;
+      out.push(`<rect x="${x(a.minute)}" y="2" width="${x(end) - x(a.minute)}" height="36" fill="${css(a.rgb)}" fill-opacity="${opacity}"/>`);
+    });
+    out.push("</g>");
+    const now = this._nowMinute();
+    if (now !== null) out.push(`<line class="now" x1="${x(now)}" x2="${x(now)}" y1="2" y2="38"/>`);
+    for (const list of LISTS) {
+      // A curve that goes on all day has no moment to show.
+      if (list !== "scenes" && this._onlyCurve(timeline, list)) continue;
+      for (const { id, minute, scene } of day.tracks[list === "scenes" ? "brightness" : list].keyframes) {
+        const k = scene === (list === "scenes") && timeline[list].find((item) => item.id === id);
+        if (!k) continue;
+        const cy = { brightness: 11, color: 29, scenes: 20 }[list];
+        const cx = x(minute);
+        const at = [...samples].reverse().find((s) => s.minute <= minute + 1) || samples[0];
+        const chosen = this._group?.entry === entryId && this._group.keyframe === id && this._group.track === list;
+        const label = `${list === "scenes" ? "Scene" : TRACKS[list].name}: ${this._describe(k, list)}, ${clock(minute)}`;
+        out.push(`<g class="handle" tabindex="0" role="button" aria-label="${esc(label)}" data-h="${esc(`${entryId}/${list}/${id}`)}" data-entry="${esc(entryId)}" data-list="${list}" data-id="${esc(id)}"><title>${esc(label)}</title>
+          <circle cx="${cx}" cy="${cy}" r="10" fill="transparent" style="stroke:none"/>
+          ${chosen ? `<circle class="ring" cx="${cx}" cy="${cy}" r="9"/>` : ""}
+          ${scene ? `<rect x="${cx - 6}" y="${cy - 6}" width="12" height="12" rx="3" fill="${css(at.rgb)}" stroke="#555"/>` : `<circle cx="${cx}" cy="${cy}" r="5.5" fill="${css(at.rgb)}" style="stroke:#555"/>`}</g>`);
+      }
+    }
+    return `<svg viewBox="0 0 ${width} ${height}" height="${height}">${out.join("")}</svg>`;
+  }
+
+  /** Two charts with one time axis: the brightness, and the temperature. */
+  _bigChart(day, timeline, width) {
+    const wide = width >= 700;
+    const texts = wide ? 32 : 6;
+    const left = 46;
+    const right = 14;
+    const tall = wide ? 170 : 150;
+    const top = 40 + texts;
+    const middle = top + tall + 16;
+    const second = middle + 22 + texts;
+    const height = second + tall + 26;
+    const { samples } = day;
+    const highest = Math.max(
+      6500,
+      ...samples.map((s) => s.kelvin ?? 0),
+      ...timeline.color.filter(isValue).map((k) => k.look.color.kelvin ?? 0),
+    );
+    const scale = (this._scale = {
+      left,
+      right,
+      width,
+      middle,
+      brightness: { top, bottom: top + tall, low: 0, high: 100 },
+      color: { top: second, bottom: second + tall, low: 1000, high: highest },
+    });
     const x = (minute) => left + (minute / 1440) * (width - left - right);
-    const y = (brightness) => bottom - (brightness / 100) * (bottom - top);
-    this._scale = big ? { left, right, top, bottom, width } : this._scale;
+    const y = (track, value) => this._y(track, value);
     const out = [];
-    const clip = `clip-${entryId}`;
-    if (big) {
-      for (const value of [0, 25, 50, 75, 100]) {
-        out.push(`<line class="grid" x1="${left}" x2="${width - right}" y1="${y(value)}" y2="${y(value)}"/>
-          <text x="${left - 6}" y="${y(value) + 4}" text-anchor="end">${value}%</text>`);
+    for (const [event, symbol] of [["sunrise", "☀↑"], ["sunset", "☀↓"]]) {
+      out.push(`<text x="${x(day[event])}" y="12" text-anchor="middle">${symbol} ${clock(day[event])}</text>`);
+    }
+    Object.keys(TRACKS).forEach((track, index) => {
+      const pane = scale[track];
+      const scenes = (sample) => sample.scenes[index];
+      out.push(`<text class="title" x="${left}" y="${pane.top - texts - 8}">${TRACKS[track].name}</text>`);
+      const lines = track === "brightness" ? [0, 25, 50, 75, 100] : [2000, 3000, 4000, 5000, 6000].concat(highest > 7000 ? [8000] : []);
+      for (const value of lines) {
+        out.push(`<line class="grid" x1="${left}" x2="${width - right}" y1="${y(track, value)}" y2="${y(track, value)}"/>
+          <text x="${left - 6}" y="${y(track, value) + 4}" text-anchor="end">${value}${TRACKS[track].unit}</text>`);
       }
       const step = width < 600 ? 6 : 3;
       for (let hour = 0; hour <= 24; hour += step) {
-        out.push(`<line class="grid" x1="${x(hour * 60)}" x2="${x(hour * 60)}" y1="${top}" y2="${bottom}"/>
-          <text x="${x(hour * 60)}" y="${height - 8}" text-anchor="middle">${hour}:00</text>`);
+        out.push(`<line class="grid" x1="${x(hour * 60)}" x2="${x(hour * 60)}" y1="${pane.top}" y2="${pane.bottom}"/>`);
+        if (index) out.push(`<text x="${x(hour * 60)}" y="${height - 8}" text-anchor="middle">${hour}:00</text>`);
       }
-      for (const [event, symbol] of [["sunrise", "☀↑"], ["sunset", "☀↓"]]) {
-        out.push(`<text x="${x(day[event])}" y="14" text-anchor="middle">${symbol} ${clock(day[event])}</text>`);
+      // The light itself: one strip per sample in the color it has.
+      const strips = [];
+      const line = [];
+      for (let i = 0; i < samples.length; i += 1) {
+        const a = samples[i];
+        if (scenes(a)) {
+          // One area for the whole scene.
+          let last = i;
+          while (samples[last + 1] && scenes(samples[last + 1]) === scenes(a)) last += 1;
+          const x1 = x(a.minute);
+          const x2 = x(samples[last + 1]?.minute ?? 1440);
+          strips.push(`<rect x="${x1}" y="${pane.top}" width="${x2 - x1}" height="${tall}" fill="${css(a.rgb)}" fill-opacity=".45"/>`);
+          i = last;
+          continue;
+        }
+        const b = samples[i + 1] || { ...a, minute: 1440 };
+        const shown = (s) => (track === "brightness" ? s.brightness : s.kelvin);
+        const from = shown(a);
+        const to = scenes(b) ? from : shown(b);
+        const [x1, x2] = [x(a.minute), x(b.minute)];
+        if (from === null) {
+          // A color has no temperature: it fills the chart.
+          strips.push(`<rect x="${x1}" y="${pane.top}" width="${x2 - x1}" height="${tall}" fill="${css(a.rgb)}" fill-opacity=".85"/>`);
+          continue;
+        }
+        const [y1, y2] = [y(track, from), y(track, to ?? from)];
+        strips.push(`<polygon points="${x1},${pane.bottom} ${x1},${y1} ${x2},${y2} ${x2},${pane.bottom}" fill="${css(a.rgb)}" fill-opacity=".85"/>`);
+        line.push(`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="var(--primary-text-color)" stroke-opacity=".55" stroke-width="1.5"/>`);
       }
-    } else {
-      out.push(`<clipPath id="${esc(clip)}"><rect x="${left}" y="${top}" width="${width - left - right}" height="${bottom - top}" rx="8"/></clipPath>`);
-    }
-    // The light itself: one strip per sample in the color it has.
-    const { samples } = day;
-    const strips = [];
-    const lines = [];
-    for (let i = 0; i < samples.length; i += 1) {
-      const a = samples[i];
-      const b = samples[i + 1] || { ...a, minute: 1440 };
-      const x1 = x(a.minute);
-      const x2 = x(b.minute);
-      if (a.scene) {
-        // One area for the whole scene.
-        while (samples[i + 1]?.scene === a.scene) i += 1;
-        const x2 = x(samples[i + 1]?.minute ?? 1440);
-        strips.push(`<rect x="${x1}" y="${top}" width="${x2 - x1}" height="${bottom - top}" fill="${css(a.rgb)}" fill-opacity=".45"/>`);
-      } else if (big) {
-        const end = b.scene ? a.brightness : b.brightness;
-        lines.push(`<line x1="${x1}" y1="${y(a.brightness)}" x2="${x2}" y2="${y(end)}" stroke="var(--primary-text-color)" stroke-opacity=".55" stroke-width="1.5"/>`);
-        strips.push(`<polygon points="${x1},${bottom} ${x1},${y(a.brightness)} ${x2},${y(end)} ${x2},${bottom}" fill="${css(a.rgb)}" fill-opacity=".85"/>`);
-      } else {
-        strips.push(`<rect x="${x1}" y="${top}" width="${x2 - x1}" height="${bottom - top}" fill="${css(a.rgb)}" fill-opacity="${0.15 + (0.85 * a.brightness) / 100}"/>`);
-      }
-    }
-    out.push(big ? `<g shape-rendering="crispEdges">${strips.join("")}</g>` : `<rect x="${left}" y="${top}" width="${width - left - right}" height="${bottom - top}" rx="8" fill="#26221d"/><g shape-rendering="crispEdges" clip-path="url(#${esc(clip)})">${strips.join("")}</g>`);
-    if (big) out.push(lines.join(""), this._sceneLabels(samples, x, top));
+      out.push(`<g shape-rendering="crispEdges">${strips.join("")}</g>${line.join("")}`);
+    });
+    out.push(this._sceneLabels(samples, x));
     const line = (cls, minute) =>
-      `<line class="${cls}" x1="${x(minute)}" x2="${x(minute)}" y1="${top}" y2="${bottom}"/>`;
+      Object.keys(TRACKS)
+        .map((track) => `<line class="${cls}" x1="${x(minute)}" x2="${x(minute)}" y1="${scale[track].top}" y2="${scale[track].bottom}"/>`)
+        .join("");
     const now = this._nowMinute();
     if (now !== null) out.push(line("now", now));
-    if (big && this._playing) out.push(line("play", this._playing.minute));
-    if (big) out.push(this._momentHandles(day, { x, y, top, bottom, width, labels }));
-    for (const { id, minute, start } of day.keyframes) {
-      const k = timeline.keyframes.find((item) => item.id === id);
-      // A curve that goes on all day has no moment to show.
-      if (!k || this._onlyCurve(timeline)) continue;
-      const scene = isScene(k);
-      const cx = x(minute);
-      const at = samples.find((s) => s.minute >= minute) || samples[samples.length - 1];
-      const hidden = scene || (isCurve(k) && at.scene);
-      const values = isCurve(k) ? { brightness: at.brightness ?? 0, color: {} } : big ? this._shown(k) : k.look;
-      const cy = big ? (hidden ? top + 12 : y(values.brightness)) : (top + bottom) / 2;
-      const selected = big ? id === this._keyframe : this._group?.entry === entryId && this._group.keyframe === id;
-      const label = `${this._describe(k)}, ${clock(minute)}, ${scene ? this._sceneName(k.look.entity_id) : `${Math.round(values.brightness)}%`}`;
-      const sample = samples.find((s) => s.minute >= minute && !s.scene === !scene) || samples[0];
-      const r = big ? 9 : 6;
-      out.push(`<g class="handle" tabindex="0" role="button" aria-label="${esc(label)}" data-entry="${esc(entryId)}" data-kf="${esc(id)}">
-        <title>${esc(label)}</title>
-        ${big ? `<line x1="${cx}" x2="${cx}" y1="${top}" y2="${bottom}"/>` : ""}
-        ${big && k.transition.type === "fade" && minute - start > 1 ? `<rect x="${x(start)}" y="${bottom + 2}" width="${cx - x(start)}" height="4" rx="2" fill="var(--primary-color)"/>` : ""}
-        <circle cx="${cx}" cy="${cy}" r="20" fill="transparent" style="stroke:none"/>
-        ${selected ? `<circle class="ring" style="stroke:var(--primary-color);stroke-width:3" cx="${cx}" cy="${cy}" r="${r + 4}"/>` : ""}
-        ${
-          scene
-            ? `<rect class="knob" x="${cx - r}" y="${cy - r}" width="${2 * r}" height="${2 * r}" rx="3" fill="${css(sample.rgb)}" stroke="#555"/>`
-            : `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${css(values.color.rgb || sample.rgb)}" style="stroke:#555"/>`
-        }</g>`);
-    }
-    const active = this.shadowRoot.activeElement?.dataset;
-    const focused = active?.kf;
-    const focusedMoment = active?.moment;
-    element.innerHTML = `<svg viewBox="0 0 ${width} ${height}" height="${height}">${out.join("")}</svg>`;
-    if (focused && focused === this._keyframe) {
-      element.querySelector(`[data-kf="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
-    } else if (focusedMoment) {
-      element.querySelector(`[data-moment="${CSS.escape(focusedMoment)}"]`)?.focus({ preventScroll: true });
-    }
+    if (this._playing) out.push(line("play", this._playing.minute));
+    const points = this._points(day, timeline);
+    out.push(this._pointTexts(points, x, width, wide));
+    const front = (p) => (this._isActive(p) ? 1 : 0);
+    out.push(points.sort((a, b) => front(a) - front(b)).map((p) => this._handle(p)).join(""));
+    return `<svg viewBox="0 0 ${width} ${height}" height="${height}">${out.join("")}</svg>`;
   }
 
-  /** The moments of the sun curve, which can be dragged to change a setting. */
-  _momentHandles(day, { x, y, top, bottom, width, labels }) {
-    const ends = [0, 0]; // Where the texts in both rows end.
-    return day.moments
-      .map(({ keyframe, kind, minute }) => {
-        const sample = [...day.samples].reverse().find((s) => s.minute <= minute + 1) || day.samples[0];
-        const cx = x(minute);
-        const cy = sample.scene || kind === "scene" ? top + 12 : y(sample.brightness);
-        const text = `${clock(minute)} ${MOMENTS[kind]}`;
-        const half = text.length * 2.9;
-        const middle = clamp(cx, half, width - half);
-        const row = labels ? ends.findIndex((end) => middle - half > end + 6) : -1;
-        if (row >= 0) ends[row] = middle + half;
-        return `<g class="handle" tabindex="0" role="button" aria-label="${esc(text)}" data-curve="${esc(keyframe)}" data-moment="${esc(kind)}">
-          <title>${esc(text)}</title>
-          <line class="tick" x1="${cx}" x2="${cx}" y1="${row >= 0 ? top - 18 + row * 13 + 3 : top}" y2="${bottom}"/>
-          <circle cx="${cx}" cy="${cy}" r="14" fill="transparent" style="stroke:none"/>
-          <path d="M${cx},${cy - 7}l7,7l-7,7l-7,-7z"/>
-          ${row >= 0 ? `<text x="${middle}" y="${top - 18 + row * 13}" text-anchor="middle">${esc(text)}</text>` : ""}</g>`;
+  _y(track, value) {
+    const { top, bottom, low, high } = this._scale[track];
+    return bottom - (clamp((value - low) / (high - low), 0, 1) * (bottom - top));
+  }
+
+  /** Everything in the big chart that can be selected and dragged. */
+  _points(day, timeline) {
+    const points = [];
+    Object.keys(TRACKS).forEach((track, index) => {
+      const { keyframes, moments } = day.tracks[track];
+      const shown = (minute) => {
+        const at = [...day.samples].reverse().find((s) => s.minute <= minute + 1) || day.samples[0];
+        return { rgb: at.rgb, value: track === "brightness" ? at.brightness : at.kelvin, scene: at.scenes[index] };
+      };
+      for (const { id, minute, start, scene } of keyframes) {
+        if (scene && track === "color") continue; // Shown once, over both.
+        const list = scene ? "scenes" : track;
+        const k = timeline[list].find((item) => item.id === id);
+        // A curve that goes on all day has no moment to show.
+        if (!k || (!scene && this._onlyCurve(timeline, track))) continue;
+        const own = isValue(k) ? this._shownValue(track, k) : null;
+        const at = shown(minute);
+        points.push({
+          track: list,
+          id,
+          moment: null,
+          minute,
+          start: k.transition.type === "fade" ? start : minute,
+          value: isValue(k) ? (track === "brightness" ? own : (own.kelvin ?? null)) : at.value,
+          rgb: own?.rgb ?? at.rgb,
+          square: scene,
+          sideways: true,
+          vertical: isValue(k) && (track === "brightness" || Boolean(own.kelvin)),
+          name: this._describe(k, list),
+        });
+      }
+      for (const { keyframe: id, kind, minute, option, level } of moments) {
+        const k = timeline[track].find((item) => item.id === id);
+        if (!k) continue;
+        const at = shown(minute);
+        const value = level ? this._curveValue(k, level) : kind === "scene" ? null : at.value;
+        points.push({ track, id, moment: kind, minute, start: minute, value, rgb: null, sideways: option !== null, vertical: level !== null, name: MOMENTS[kind] });
+      }
+    });
+    return points;
+  }
+
+  _key({ track, id, moment }) {
+    return `${track}/${id}/${moment ?? ""}`;
+  }
+
+  _isActive(point) {
+    return Boolean(this._active) && this._key(this._active) === this._key(point);
+  }
+
+  _pointOf(active) {
+    const day = this._evaluated[this._entry];
+    if (!day || !this._currentTimeline || day.timeline !== this._timeline) return undefined;
+    return this._points(day, this._currentTimeline).find((p) => this._key(p) === this._key(active));
+  }
+
+  /** Where a point is in the chart. */
+  _place({ track, minute, value }) {
+    const { left, right, width } = this._scale;
+    const pane = track === "scenes" ? "brightness" : track;
+    return [
+      left + (minute / 1440) * (width - left - right),
+      value === null || track === "scenes" ? this._scale[pane].top + 14 : this._y(pane, value),
+    ];
+  }
+
+  _valueText({ track, value }) {
+    if (value === null || value === undefined || track === "scenes") return "";
+    return `${Math.round(value)}${track === "brightness" ? " %" : " K"}`;
+  }
+
+  _handle(p) {
+    const [cx, cy] = this._place(p);
+    const key = esc(this._key(p));
+    const selected = this._isActive(p);
+    const scene = p.track === "scenes";
+    const pane = this._scale[scene ? "brightness" : p.track];
+    const bottom = scene ? this._scale.color.bottom : pane.bottom;
+    const text = [p.name, clock(p.minute), this._valueText(p)].filter(Boolean).join(", ");
+    const hint = p.sideways && p.vertical ? "" : p.sideways ? " (moves in time only)" : p.vertical ? " (moves up and down only)" : " (can’t be moved)";
+    const arrow = (turn) => `<path class="arrow" style="stroke:none;fill:var(--primary-color)" transform="rotate(${turn})" d="M15,-5l7,5l-7,5z"/>`;
+    const shape = p.moment
+      ? '<path d="M0,-7l7,7l-7,7l-7,-7z"/>'
+      : p.square
+        ? `<rect class="knob" x="-9" y="-9" width="18" height="18" rx="3" fill="${css(p.rgb)}" style="stroke:#555"/>`
+        : `<circle r="9" fill="${css(p.rgb)}" style="stroke:#555"/>`;
+    const x = (minute) => this._place({ ...p, minute })[0];
+    return `<line class="tick ${selected ? "selected" : ""}" data-l="${key}" x1="${cx}" x2="${cx}" y1="${pane.top}" y2="${bottom}"/>
+      ${p.minute - p.start > 1 ? `<rect data-fade="${key}" x="${x(p.start)}" y="${bottom + 2}" width="${cx - x(p.start)}" height="4" rx="2" fill="var(--primary-color)"/>` : ""}
+      <g class="handle ${p.sideways ? "h" : ""} ${p.vertical ? "v" : ""} ${selected ? "selected" : ""}" tabindex="0" role="button" aria-label="${esc(text + hint)}" aria-pressed="${selected}"
+        data-h="${key}" data-list="${p.track}" data-id="${esc(p.id)}" data-moment="${esc(p.moment ?? "")}" transform="translate(${cx},${cy})">
+        <title>${esc(text + hint)}</title><circle r="${p.moment ? 15 : 20}" fill="transparent" style="stroke:none"/>
+        ${selected ? `<circle class="ring" style="stroke:var(--primary-color);stroke-width:3" r="${p.moment ? 11 : 13}"/>${p.sideways ? arrow(0) + arrow(180) : ""}${p.vertical ? arrow(90) + arrow(270) : ""}` : ""}
+        ${shape}</g>`;
+  }
+
+  /** The names of the points above their chart, as far as there is room. */
+  _pointTexts(points, x, width, wide) {
+    if (!wide) return "";
+    return Object.keys(TRACKS)
+      .map((track) => {
+        const ends = [0, 0]; // Where the texts in both rows end.
+        const { top } = this._scale[track];
+        return points
+          .filter((p) => p.track === track || (track === "brightness" && p.track === "scenes"))
+          .sort((a, b) => a.minute - b.minute)
+          .map((p) => {
+            const text = `${clock(p.minute)} ${p.name}`;
+            const half = text.length * 2.9;
+            const at = clamp(x(p.minute), half, width - half);
+            const row = ends.findIndex((end) => at - half > end + 6);
+            if (row < 0) return "";
+            ends[row] = at + half;
+            return `<text x="${at}" y="${top - 20 + row * 13}" text-anchor="middle">${esc(text)}</text>`;
+          })
+          .join("");
       })
       .join("");
   }
 
-  /** Move a moment of the sun curve by changing the setting behind it. */
-  _moveMoment(k, moment, minutes) {
-    const { option, value, step } = moment;
-    if (typeof value === "string") {
-      this._setCurve(k, option, `${clock(clamp(parseClock(value) + minutes, 0, LAST))}:00`);
-    } else {
-      const moved = value + minutes * step;
-      this._setCurve(k, option, option.endsWith("offset") ? moved : Math.max(0, moved));
+  /** Put what is dragged where the pointer has it. */
+  _placeDrag() {
+    const drag = this._drag;
+    const svg = this.shadowRoot.querySelector(`[data-chart="${CSS.escape(this._entry)}"] svg`);
+    if (!drag || !svg) return;
+    const key = CSS.escape(drag.key);
+    const [cx, cy] = this._place(drag);
+    svg.querySelector(`[data-h="${key}"]`)?.setAttribute("transform", `translate(${cx},${cy})`);
+    const line = svg.querySelector(`[data-l="${key}"]`);
+    line?.setAttribute("x1", cx);
+    line?.setAttribute("x2", cx);
+    svg.querySelector(`[data-fade="${key}"]`)?.remove();
+    let bubble = svg.querySelector(".bubble");
+    if (drag.dropped) {
+      bubble?.remove();
+      return;
     }
+    if (!bubble) {
+      bubble = document.createElementNS(svg.namespaceURI, "g");
+      bubble.setAttribute("class", "bubble");
+      bubble.innerHTML = '<rect y="-19" height="26" rx="6"/><text text-anchor="middle"></text>';
+      svg.append(bubble);
+    }
+    const text = drag.hint || [clock(drag.minute), this._valueText(drag)].filter(Boolean).join("  ·  ");
+    const half = text.length * 3.7 + 10;
+    bubble.lastChild.textContent = text;
+    bubble.firstChild.setAttribute("x", -half);
+    bubble.firstChild.setAttribute("width", 2 * half);
+    const above = cy > 60 ? cy - 34 : cy + 46;
+    bubble.setAttribute("transform", `translate(${clamp(cx, half, this._scale.width - half)},${above})`);
   }
 
-  /** The values of a keyframe for what the chart shows: all lights or one. */
-  _shown(keyframe) {
-    return keyframe.look.lights?.[this._light] || keyframe.look;
+  /** The value of a point for what the chart shows: all lights or one. */
+  _shownValue(track, k) {
+    return k.look.lights[this._light] ?? k.look[track];
+  }
+
+  _setShownValue(track, k, value) {
+    const stored = track === "brightness" ? value : { kelvin: value };
+    if (this._light in k.look.lights) k.look.lights[this._light] = stored;
+    else k.look[track] = stored;
   }
 
   _sceneName(id) {
     return this._hass.states[id]?.attributes.friendly_name || id;
   }
 
-  _sceneLabels(samples, x, top) {
+  /** The name of each scene in the middle of its area. */
+  _sceneLabels(samples, x) {
     const labels = [];
-    let begin = null;
-    samples.forEach((sample, i) => {
-      if (sample.scene && begin?.scene !== sample.scene) begin = sample;
-      const following = samples[i + 1];
-      if (begin && following?.scene !== begin.scene) {
-        const end = following ? following.minute : 1440;
-        const room = x(end) - x(begin.minute);
-        const name = this._sceneName(begin.scene);
-        if (room > name.length * 6.5) {
-          labels.push(`<text x="${(x(begin.minute) + x(end)) / 2}" y="${top + 60}" text-anchor="middle" style="fill:var(--primary-text-color)">${esc(name)}</text>`);
+    Object.keys(TRACKS).forEach((track, index) => {
+      const { top, bottom } = this._scale[track];
+      let begin = null;
+      samples.forEach((sample, i) => {
+        const scene = sample.scenes[index];
+        if (scene && begin?.scene !== scene) begin = { scene, minute: sample.minute };
+        const following = samples[i + 1];
+        if (begin && following?.scenes[index] !== begin.scene) {
+          const end = following ? following.minute : 1440;
+          const name = this._sceneName(begin.scene);
+          if (x(end) - x(begin.minute) > name.length * 6.5) {
+            labels.push(`<text x="${(x(begin.minute) + x(end)) / 2}" y="${(top + bottom) / 2}" text-anchor="middle" style="fill:var(--primary-text-color)">${esc(name)}</text>`);
+          }
+          begin = null;
         }
-        begin = null;
-      }
+      });
     });
     return labels.join("");
   }
@@ -1061,32 +1465,43 @@ class LightTimelines extends HTMLElement {
     const day = this._evaluated[this._entry];
     const root = this.shadowRoot;
     const notes = root.querySelector("[data-notes]");
-    if (!day || !notes) return;
+    const timeline = this._currentTimeline;
+    if (!day || !notes || !timeline) return;
+    const points = this._points(day, timeline).sort((a, b) => a.minute - b.minute);
     const list = root.querySelector("[data-moments]");
     if (list) {
-      list.innerHTML = day.moments
-        .map(({ kind, minute }) => `<span><b>${clock(minute)}</b> ${esc(MOMENTS[kind])}</span>`)
+      list.innerHTML = Object.keys(TRACKS)
+        .map((track) => {
+          const items = points
+            .filter((p) => p.track === track || p.track === "scenes")
+            .map((p) => `<span><b>${clock(p.minute)}</b> ${esc(p.name)}</span>`);
+          return `<div class="moments muted"><b>${TRACKS[track].name}</b>${items.join("")}</div>`;
+        })
         .join("");
     }
-    const current = day.keyframes.find((k) => k.id === this._keyframe);
-    const time = root.querySelector("[data-time]");
-    if (time && current && this._currentKeyframe.anchor.type === "sun") {
+    for (const element of root.querySelectorAll("[data-time]")) {
+      const { time: track } = element.dataset;
+      const k = this._current(track);
+      const { keyframes } = day.tracks[track === "scenes" ? "brightness" : track];
+      const current = k && keyframes.find((item) => item.id === k.id && item.scene === isScene(k));
+      if (!current || k.anchor.type === "clock") continue;
       const [low, high] = current.span;
-      time.textContent = `${clock(current.minute)} on this day; ${clock(low)}–${clock(high)} in the year`;
+      element.textContent = `= ${clock(current.minute)} on this day${high - low < 1 ? "" : `, ${clock(low)}–${clock(high)} in the year`}`;
     }
-    const names = day.overlaps.map((id) => {
-      const k = this._currentTimeline.keyframes.find((item) => item.id === id);
-      return k ? `“${this._describe(k)}”` : "";
+    const names = LISTS.flatMap((track) => {
+      const overlaps = track === "scenes" ? day.tracks.color.overlaps.concat(day.tracks.brightness.overlaps) : day.tracks[track].overlaps;
+      return timeline[track].filter((k) => overlaps.includes(k.id)).map((k) => `“${this._describe(k, track)}”`);
     });
     notes.innerHTML = this._problem
       ? `<span class="warn">${esc(this._problem)}</span>`
       : names.length
-        ? `<span class="warn">${esc(names.join(", "))} meets the next keyframe in part of the year. It then stays just before it. Limits or less change with the seasons prevent this.</span>`
+        ? `<span class="warn">${esc([...new Set(names)].join(", "))} meets the next point in part of the year. It then stays just before it. Limits or less change with the seasons prevent this.</span>`
         : "";
   }
 
   async _drawYear() {
-    const k = this._currentKeyframe;
+    const track = this._yearTrack;
+    const k = track && this._current(track);
     if (!k || k.anchor.type !== "sun") {
       this._year = null;
       return;
@@ -1102,6 +1517,7 @@ class LightTimelines extends HTMLElement {
         entry_id: this._entry,
         profile: this._draft,
         timeline_id: this._timeline,
+        track,
         keyframe_id: k.id,
         date: this._date,
       });
@@ -1143,74 +1559,148 @@ class LightTimelines extends HTMLElement {
   // --- Changes
 
   /** Apply a change to the draft without rebuilding the controls. */
-  _edit(change, key) {
+  _edit(track, change, key) {
     this._remember(key);
-    change(this._currentKeyframe);
+    change(this._current(track));
     this._updateHeader();
     this._evaluate(this._entry);
     this._drawYear();
   }
 
-  _move(keyframe, minutes) {
-    const a = keyframe.anchor;
-    if (a.type === "clock") a.minute = clamp(a.minute + minutes, 0, LAST);
+  /** Move a point; what depends on it moves along by itself. */
+  _move(k, minutes) {
+    const a = k.anchor;
+    if (a.type === "clock") a.minute = clamp(Math.round(a.minute + minutes), 0, LAST);
     else a.offset = clamp(Math.round(a.offset + minutes), -720, 720);
   }
 
-  _setLook(keyframe, kind) {
-    const old = keyframe.look;
-    if (kind === old.type) return;
-    this._oldLooks = { ...(this._oldLooks?.id === keyframe.id ? this._oldLooks : { id: keyframe.id }), [old.type]: old };
-    const kept = this._oldLooks[kind];
-    if (kept) {
-      keyframe.look = kept;
-    } else if (kind === "sun") {
-      // The same curve as elsewhere in this timeline.
-      const other = this._currentTimeline.keyframes.find((k) => k !== keyframe && isCurve(k));
-      keyframe.look = { type: "sun", settings: clone(other?.look.settings ?? {}) };
-    } else if (kind === "light") {
-      keyframe.look = { type: "light", brightness: 50, color: { kelvin: 2700 }, lights: {} };
+  /** Change the settings behind a moment of the sun curve. */
+  _moveMoment(k, moment, minutes) {
+    const { option, value, step } = moment;
+    if (typeof value === "string") {
+      this._setCurve(k, option, `${clock(clamp(parseClock(value) + Math.round(minutes), 0, LAST))}:00`);
     } else {
-      const scenes = Object.keys(this._hass.states).filter((id) => id.startsWith("scene.")).sort();
-      // Preferably one with these lights, or the members of a light group.
-      const lights = this._profile.lights.flatMap((id) => {
-        const { entity_id: members, group_entities: device } = this._hass.states[id]?.attributes || {};
-        return [id, ...(members || []), ...(device || [])];
-      });
-      const first =
-        scenes.find((id) => this._hass.states[id].attributes.entity_id?.some((e) => lights.includes(e))) || scenes[0];
-      if (!first) {
-        this._toast("There are no scenes in Home Assistant yet.");
-        return;
-      }
-      keyframe.look = { type: "scene", entity_id: first };
-    }
-    if (kind === "scene" && keyframe.transition.type === "blend") {
-      keyframe.transition = { type: "fade", minutes: 5, easing: "linear" };
+      const moved = value + Math.round(minutes) * step;
+      this._setCurve(k, option, option.endsWith("offset") ? clamp(moved, -43200, 43200) : clamp(moved, 0, 43200));
     }
   }
 
-  _addKeyframe(minute) {
+  /** The level can't cross the other end of the range of the curve. */
+  _setLevel(k, option, value) {
+    const other = option.startsWith("min_") ? option.replace("min_", "max_") : option.replace("max_", "min_");
+    if (option.startsWith("min_")) value = Math.min(value, this._curveValue(k, other));
+    if (option.startsWith("max_")) value = Math.max(value, this._curveValue(k, other));
+    this._setCurve(k, option, value);
+    return value;
+  }
+
+  /** The points that depend on a point, or only those on its moments. */
+  _dependents(track, id, moments = false) {
+    return LISTS.flatMap((list) =>
+      this._currentTimeline[list].filter((k) => {
+        const a = k.anchor;
+        return a.type === "point" && a.track === track && a.id === id && (a.moment || !moments);
+      }),
+    );
+  }
+
+  /** Before a point goes away: what depends on it gets a time of its own. */
+  _release(track, k, moments = false) {
+    const dependents = this._dependents(track, k.id, moments);
+    for (const other of dependents) {
+      const { moment, offset } = other.anchor;
+      if (moment) {
+        other.anchor = { type: "clock", minute: Math.round(this._minuteOf(other) ?? 720) };
+      } else {
+        other.anchor = clone(k.anchor);
+        this._move(other, offset);
+      }
+    }
+    if (dependents.length) {
+      this._toast(`${dependents.length === 1 ? "1 point" : `${dependents.length} points`} depended on it and kept the same time.`);
+    }
+  }
+
+  /** When a keyframe is on the shown day. */
+  _minuteOf(k) {
+    const day = this._evaluated[this._entry];
+    for (const track of Object.keys(TRACKS)) {
+      const list = isScene(k) ? "scenes" : track;
+      if (!this._currentTimeline[list].includes(k)) continue;
+      return day?.tracks[track].keyframes.find((item) => item.id === k.id && item.scene === isScene(k))?.minute;
+    }
+    return undefined;
+  }
+
+  /** Replace all points of a track. */
+  _replaceTrack(track, keyframes) {
     const timeline = this._currentTimeline;
-    const at = clamp(Math.round(minute / 5) * 5, 0, LAST);
+    for (const k of timeline[track]) {
+      if (!keyframes.some((item) => item.id === k.id && item.look.type === k.look.type)) this._release(track, k);
+    }
+    timeline[track] = keyframes;
+    this._unselect(track);
+  }
+
+  _setLook(track, k, kind) {
+    const old = k.look;
+    if (kind === old.type) return;
+    if (old.type === "sun") this._release(track, k, true);
+    const id = `${track}/${k.id}`;
+    this._oldLooks = { ...(this._oldLooks?.id === id ? this._oldLooks : { id }), [old.type]: old };
+    if (this._oldLooks[kind]) {
+      k.look = this._oldLooks[kind];
+    } else if (kind === "sun") {
+      // The same curve as elsewhere in this track.
+      const other = this._currentTimeline[track].find((item) => item !== k && isCurve(item));
+      k.look = { type: "sun", settings: clone(other?.look.settings ?? {}) };
+    } else {
+      k.look = this._ownValue(track, this._minuteOf(k) ?? 720);
+    }
+  }
+
+  /** What a track shows at a moment, as a value to start from. */
+  _ownValue(track, minute) {
     const samples = this._evaluated[this._entry]?.samples || [];
-    const sample = [...samples].reverse().find((s) => s.minute <= at && !s.scene);
+    const index = Object.keys(TRACKS).indexOf(track);
+    const sample = [...samples].reverse().find((s) => s.minute <= minute && !s.scenes[index]);
+    const value =
+      track === "brightness"
+        ? clamp(Math.round(sample?.brightness ?? 50), 1, 100)
+        : sample?.rgb && !sample.kelvin
+          ? { rgb: sample.rgb }
+          : { kelvin: sample?.kelvin ?? 2700 };
+    return { type: "value", [track]: value, lights: {} };
+  }
+
+  _firstScene() {
+    const scenes = Object.keys(this._hass.states).filter((id) => id.startsWith("scene.")).sort();
+    // Preferably one with these lights, or the members of a light group.
+    const lights = this._profile.lights.flatMap((id) => {
+      const { entity_id: members, group_entities: device } = this._hass.states[id]?.attributes || {};
+      return [id, ...(members || []), ...(device || [])];
+    });
+    return scenes.find((id) => this._hass.states[id].attributes.entity_id?.some((e) => lights.includes(e))) || scenes[0];
+  }
+
+  _addKeyframe(list, minute) {
+    const scene = list === "scenes" && this._firstScene();
+    if (list === "scenes" && !scene) {
+      this._toast("There are no scenes in Home Assistant yet.");
+      return;
+    }
+    const at = clamp(Math.round(minute / 5) * 5, 0, LAST);
     this._remember();
-    const keyframe = {
+    const k = {
       id: newId(),
       name: "",
       anchor: { type: "clock", minute: at },
-      transition: { type: "blend", minutes: 0, easing: "linear" },
+      transition: { type: scene ? "fade" : "blend", minutes: scene ? 5 : 0, easing: "linear" },
       auto_on: false,
-      look: {
-        type: "light",
-        brightness: clamp(Math.round(sample?.brightness ?? 50), 1, 100),
-        color: sample?.rgb && !sample.kelvin ? { rgb: sample.rgb } : { kelvin: sample?.kelvin ?? 2700 },
-        lights: {},
-      },
+      look: scene ? { type: "scene", entity_id: scene } : this._ownValue(list, at),
     };
-    timeline.keyframes.push(keyframe);
-    this._keyframe = keyframe.id;
+    this._currentTimeline[list].push(k);
+    this._select(list, k.id);
     this._render();
   }
 
@@ -1252,7 +1742,8 @@ class LightTimelines extends HTMLElement {
       if (draft.selection === timeline.name) draft.selection = AUTOMATIC;
       this._timeline = draft.timelines[0].id;
     }
-    this._keyframe = null;
+    this._selected = {};
+    this._active = null;
     this._render();
   }
 
@@ -1279,11 +1770,13 @@ class LightTimelines extends HTMLElement {
     }
   }
 
-  _open(entryId, keyframe = null) {
+  _open(entryId, group = null) {
     this._stopPreview();
     this._entry = entryId;
     this._timeline = this._activeTimeline(entryId)?.id ?? null;
-    this._keyframe = keyframe;
+    this._selected = {};
+    this._active = this._drag = null;
+    if (group) this._select(group.track, group.keyframe);
     this._light = null;
     this._render();
     this.scrollIntoView?.();
@@ -1330,11 +1823,8 @@ class LightTimelines extends HTMLElement {
       return;
     }
     // The sun curve is best shown as it is now.
-    const current =
-      this._currentKeyframe &&
-      !isCurve(this._currentKeyframe) &&
-      this._evaluated[this._entry]?.keyframes.find((k) => k.id === this._keyframe);
-    const at = minute ?? this._playing?.minute ?? (current || undefined)?.minute ?? this._nowMinute() ?? 720;
+    const selected = this._active && this._pointOf(this._active);
+    const at = minute ?? this._playing?.minute ?? selected?.minute ?? this._nowMinute() ?? 720;
     this._showing = true;
     try {
       const { shown } = await this._hass.callWS({
@@ -1389,14 +1879,17 @@ class LightTimelines extends HTMLElement {
     const root = this.shadowRoot;
     root.addEventListener("click", (event) => {
       const button = event.target.closest("[data-act]");
-      if (button && !button.disabled) this._act(button.dataset.act, button.dataset);
+      if (button && !button.disabled) this._act(button.dataset.act, button.dataset, button.closest("[data-track]")?.dataset.track);
     });
     root.addEventListener("input", (event) => this._input(event.target, false));
     root.addEventListener("change", (event) => this._input(event.target, true));
     root.addEventListener("pointerdown", (event) => this._pointerDown(event));
     root.addEventListener("dblclick", (event) => {
       const chart = event.target.closest(`[data-chart="${CSS.escape(this._entry || "")}"]`);
-      if (chart && !event.target.closest("[data-kf], [data-moment]")) this._addKeyframe(this._minuteAt(chart, event));
+      if (chart && !event.target.closest(".handle")) {
+        const track = event.clientY - chart.getBoundingClientRect().top < this._scale.middle ? "brightness" : "color";
+        this._addKeyframe(track, this._minuteAt(chart, event));
+      }
     });
     root.addEventListener("keydown", (event) => this._keyDown(event));
   }
@@ -1407,14 +1900,15 @@ class LightTimelines extends HTMLElement {
     return clamp(((x - left) / (width - left - right)) * 1440, 0, LAST);
   }
 
-  _act(act, data) {
+  _act(act, data, track) {
     const by = Number(data.by);
     const actions = {
       menu: () =>
         this.dispatchEvent(new CustomEvent("hass-toggle-menu", { bubbles: true, composed: true })),
       house: () => {
         this._stopPreview();
-        this._entry = this._keyframe = null;
+        this._entry = this._active = this._drag = null;
+        this._selected = {};
         this._render();
       },
       undo: () => this._undo(),
@@ -1429,21 +1923,61 @@ class LightTimelines extends HTMLElement {
         this._setDate(date.toISOString().slice(0, 10));
       },
       more: () => (this._more = !this._more),
+      "more-time": () => (this._moreTime = !this._moreTime),
       "curve-reset": () => {
         this._remember();
-        this._currentKeyframe.look.settings = {};
+        if (data.scope === "shared") this._currentTimeline.sun = {};
+        else this._curveOf(track).look.settings = {};
         this._render();
       },
+      "share-settings": () => {
+        this._remember();
+        const { settings } = this._curveOf(track).look;
+        for (const key of SHARED) delete settings[key];
+        this._render();
+      },
+      "curve-time": () => {
+        const k = this._curveOf(track);
+        const moment = this._momentOf(track, k.id, this._active.moment);
+        const fixed = this._curveValue(k, `${data.event}_time`) !== null;
+        if (fixed === (data.kind === "clock")) return;
+        this._remember();
+        if (data.kind === "clock") {
+          this._setCurve(k, `${data.event}_time`, `${clock(moment.minute)}:00`);
+          this._setCurve(k, `${data.event}_offset`, 0);
+        } else {
+          this._setCurve(k, `${data.event}_time`, null);
+        }
+        this._render();
+      },
+      "track-curve": () => {
+        this._remember();
+        this._replaceTrack(track, [
+          {
+            id: "curve",
+            name: "",
+            anchor: { type: "clock", minute: 0 },
+            transition: { type: "fade", minutes: 0, easing: "linear" },
+            auto_on: false,
+            look: { type: "sun", settings: {} },
+          },
+        ]);
+        this._render();
+      },
+      "own-points": () => this._ownPoints(track),
       "start-over": async () => {
         const draft = await this._hass.callWS({ type: `${API}import`, entry_id: this._entry });
         this._remember();
-        this._currentTimeline.keyframes = draft.timelines[0].keyframes;
-        this._keyframe = null;
+        const { sun, brightness, color, scenes } = draft.timelines[0];
+        Object.assign(this._currentTimeline, { sun, brightness, color, scenes });
+        this._selected = {};
+        this._active = null;
         this._render();
       },
       timeline: () => {
         this._timeline = data.id;
-        this._keyframe = null;
+        this._selected = {};
+        this._active = this._drag = null;
         this._render();
       },
       "add-timeline": () => this._addTimeline(),
@@ -1451,54 +1985,38 @@ class LightTimelines extends HTMLElement {
       day: () => this._toggleDay(Number(data.day)),
       show: () => this._toggleShow(),
       play: () => this._togglePlay(),
-      "add-keyframe": () => {
+      add: () => {
+        const { list } = data;
+        const track = list === "scenes" ? "brightness" : list;
+        if (list === "scenes") return this._addKeyframe(list, 1260);
         // Halfway the longest gap.
-        const minutes = [0, ...(this._evaluated[this._entry]?.keyframes.map((k) => k.minute) || []), 1440];
+        const minutes = [0, ...(this._evaluated[this._entry]?.tracks[track].keyframes.map((k) => k.minute) || []), 1440];
         let best = 0;
         minutes.forEach((m, i) => {
           if (i && m - minutes[i - 1] > minutes[best + 1] - minutes[best]) best = i - 1;
         });
-        this._addKeyframe((minutes[best] + minutes[best + 1]) / 2);
+        return this._addKeyframe(list, (minutes[best] + minutes[best + 1]) / 2);
       },
       "copy-keyframe": () => {
         this._remember();
-        const copy = { ...clone(this._currentKeyframe), id: newId() };
+        const copy = { ...clone(this._current(track)), id: newId() };
         this._move(copy, 30);
-        this._currentTimeline.keyframes.push(copy);
-        this._keyframe = copy.id;
+        this._currentTimeline[track].push(copy);
+        this._select(track, copy.id);
         this._render();
       },
       "delete-keyframe": () => {
         this._remember();
         const timeline = this._currentTimeline;
-        timeline.keyframes = timeline.keyframes.filter((k) => k.id !== this._keyframe);
-        this._keyframe = null;
+        const k = this._current(track);
+        this._release(track, k);
+        timeline[track] = timeline[track].filter((item) => item !== k);
+        this._unselect(track);
         this._render();
       },
-      anchor: () => {
-        const k = this._currentKeyframe;
-        if (k.anchor.type === data.kind) return;
-        this._remember();
-        const day = this._evaluated[this._entry];
-        const minute = day?.keyframes.find((item) => item.id === k.id)?.minute ?? 720;
-        if (data.kind === "clock") {
-          k.anchor = { type: "clock", minute: Math.round(minute) };
-        } else {
-          const event = Math.abs(minute - day.sunrise) < Math.abs(minute - day.sunset) ? "sunrise" : "sunset";
-          k.anchor = {
-            type: "sun",
-            event,
-            elevation: 0,
-            offset: clamp(Math.round(minute - day[event]), -720, 720),
-            follow: 100,
-            earliest: null,
-            latest: null,
-          };
-        }
-        this._render();
-      },
+      anchor: () => this._setAnchor(track, data.kind),
       transition: () => {
-        const t = this._currentKeyframe.transition;
+        const t = this._current(track).transition;
         if (t.type === data.kind) return;
         this._remember();
         t.type = data.kind;
@@ -1507,15 +2025,16 @@ class LightTimelines extends HTMLElement {
       },
       look: () => {
         this._remember();
-        this._setLook(this._currentKeyframe, data.kind);
+        this._setLook(track, this._current(track), data.kind);
         this._render();
       },
       color: () => {
         this._remember();
-        const k = this._currentKeyframe;
-        const values = data.light === "all" ? k.look : k.look.lights[data.light];
-        if (data.kind === "kelvin") values.color = { kelvin: values.color.kelvin || 2700 };
-        else values.color = { rgb: values.color.rgb || [255, 140, 60] };
+        const { look } = this._current(track);
+        const old = data.light === "all" ? look.color : look.lights[data.light];
+        const value = data.kind === "kelvin" ? { kelvin: old.kelvin || 2700 } : { rgb: old.rgb || [255, 140, 60] };
+        if (data.light === "all") look.color = value;
+        else look.lights[data.light] = value;
         this._render();
       },
       release: () => {
@@ -1531,25 +2050,24 @@ class LightTimelines extends HTMLElement {
       shift: () => this._changeTogether((k) => this._move(k, by)),
       dim: () =>
         this._changeTogether((k) => {
-          if (!isLight(k)) return;
-          for (const values of [k.look, ...Object.values(k.look.lights)]) {
-            values.brightness = clamp(values.brightness + by, 1, 100);
-          }
+          if (!isValue(k)) return;
+          const { look } = k;
+          look.brightness = clamp(look.brightness + by, 1, 100);
+          for (const id of Object.keys(look.lights)) look.lights[id] = clamp(look.lights[id] + by, 1, 100);
         }),
       warm: () =>
         this._changeTogether((k) => {
-          if (!isLight(k)) return;
-          for (const { color } of [k.look, ...Object.values(k.look.lights)]) {
+          if (!isValue(k)) return;
+          for (const color of [k.look.color, ...Object.values(k.look.lights)]) {
             if (color.kelvin) color.kelvin = clamp(Math.round(1e6 / (1e6 / color.kelvin + by)), 1000, 10000);
           }
         }),
       "group-transition": () =>
         this._changeTogether((k) => {
-          if (data.kind === "blend" && isScene(k)) return;
           k.transition.type = data.kind;
           if (data.kind === "fade") k.transition.minutes = 30;
         }),
-      "edit-group": () => this._open(this._group.entry, this._group.keyframe),
+      "edit-group": () => this._open(this._group.entry, this._group),
     };
     actions[act]?.();
   }
@@ -1567,15 +2085,13 @@ class LightTimelines extends HTMLElement {
       else this._together.delete(target.dataset.together);
       return;
     }
+    const track = target.closest("[data-track]")?.dataset.track;
     if (target.dataset.own !== undefined) {
       if (!done) return;
       this._remember();
-      const { look } = this._currentKeyframe;
-      if (target.checked) {
-        look.lights[target.dataset.own] = clone({ brightness: look.brightness, color: look.color });
-      } else {
-        delete look.lights[target.dataset.own];
-      }
+      const { look } = this._current(track);
+      if (target.checked) look.lights[target.dataset.own] = clone(look[track]);
+      else delete look.lights[target.dataset.own];
       this._render();
       return;
     }
@@ -1614,8 +2130,8 @@ class LightTimelines extends HTMLElement {
     }
     if (field.startsWith("curve:")) {
       const [, key, type] = field.split(":");
-      const k = this._currentKeyframe;
-      const part = (name) => this.shadowRoot.querySelector(`[data-f="curve:${key}:${name}"]`);
+      const k = track && track !== "scenes" ? this._curveOf(track) : null;
+      const part = (name) => target.closest(".fields").querySelector(`[data-f="curve:${key}:${name}"]`);
       const within = (el) => clamp(Number(el.value) || 0, Number(el.min), Number(el.max));
       const value = {
         number: () => Math.round(within(target)),
@@ -1631,131 +2147,267 @@ class LightTimelines extends HTMLElement {
       return;
     }
     const [kind, light] = field.split(/:(.*)/);
-    const number = clamp(Number(target.value) || 0, Number(target.min || -1e9), Number(target.max || 1e9));
+    const low = target.min === "" || target.min === undefined ? -1e9 : Number(target.min);
+    const high = target.max === "" || target.max === undefined ? 1e9 : Number(target.max);
+    const number = clamp(Number(target.value) || 0, low, high);
+    if (kind === "event") {
+      if (target.value) this._setAnchor(track, target.value);
+      return;
+    }
+    const near = (name) => target.closest(".fields")?.querySelector(`[data-f="${name}"]`);
     const change = (k) => {
-      const values = !light || light === "all" ? k.look : k.look.lights[light];
+      const { anchor } = k;
+      const setValue = (value) => {
+        if (light === "all") k.look[track] = value;
+        else k.look.lights[light] = value;
+      };
+      const setNumber = () => setValue(track === "brightness" ? number : { kelvin: Math.round(number) });
+      const setOffset = () => (anchor.offset = clamp(Math.round(Number(near("offset").value) || 0), 0, 720) * Number(near("side").value));
       const set = {
         name: () => (k.name = target.value.trim()),
-        minute: () => (k.anchor.minute = parseClock(target.value) ?? k.anchor.minute),
-        event: () => (k.anchor.event = target.value),
-        elevation: () => (k.anchor.elevation = number),
-        offset: () => (k.anchor.offset = number),
-        follow: () => (k.anchor.follow = number),
-        earliest: () => (k.anchor.earliest = parseClock(target.value)),
-        latest: () => (k.anchor.latest = parseClock(target.value)),
+        minute: () => (anchor.minute = parseClock(target.value) ?? anchor.minute),
+        elevation: () => (anchor.elevation = number),
+        offset: setOffset,
+        side: setOffset,
+        target: () => {
+          const [other, id, moment] = JSON.parse(target.value);
+          k.anchor = this._pointAnchor(track, k, { track: other, id, moment });
+        },
+        follow: () => (anchor.follow = number),
+        earliest: () => (anchor.earliest = parseClock(target.value)),
+        latest: () => (anchor.latest = parseClock(target.value)),
         minutes: () => (k.transition.minutes = number),
         easing: () => (k.transition.easing = target.value),
         auto_on: () => (k.auto_on = target.checked),
         scene: () => (k.look.entity_id = target.value),
-        brightness: () => (values.brightness = number),
-        kelvin: () => (values.color = { kelvin: number }),
-        rgb: () => (values.color = { rgb: fromHex(target.value) }),
+        slide: setNumber,
+        value: setNumber,
+        rgb: () => setValue({ rgb: fromHex(target.value) }),
       };
       set[kind]();
     };
     if (slider) {
       // Its `change` event has the value of the last `input` event.
       if (done) return;
-      this._edit(change, field);
+      this._edit(track, change, `${track}:${field}`);
       const out = this.shadowRoot.querySelector(`[data-out="${CSS.escape(field)}"]`);
-      if (out) out.textContent = kind === "kelvin" ? `${number} K` : `${number}%`;
+      if (out) out.textContent = `${number}%`;
+      const exact = target.parentElement.querySelector(`[data-f="value:${CSS.escape(light || "")}"]`);
+      if (exact) exact.value = number;
       return;
     }
     this._remember();
-    change(this._currentKeyframe);
+    change(this._current(track));
     this._render();
   }
 
+  /** Let the time of a point depend on something else; it keeps its time today. */
+  _setAnchor(list, kind) {
+    const k = this._current(list);
+    const { anchor } = k;
+    if ((anchor.type === "sun" ? anchor.event : anchor.type) === kind) return;
+    const day = this._evaluated[this._entry];
+    const minute = this._minuteOf(k) ?? 720;
+    let changed;
+    if (kind === "clock") {
+      changed = { type: "clock", minute: Math.round(minute) };
+    } else if (kind === "point") {
+      const targets = this._targets(list, k);
+      if (!targets.length) {
+        this._toast("There is no other point to depend on yet.");
+        return;
+      }
+      const nearest = targets.reduce((a, b) => (Math.abs(b.minute - minute) < Math.abs(a.minute - minute) ? b : a));
+      changed = this._pointAnchor(list, k, nearest);
+    } else {
+      // Other events than sunrise and sunset start at the event itself.
+      const at = day?.[kind];
+      changed = {
+        type: "sun",
+        event: kind,
+        elevation: 0,
+        offset: at === undefined ? 0 : clamp(Math.round(minute - at), -720, 720),
+        follow: 100,
+        earliest: null,
+        latest: null,
+      };
+    }
+    this._remember();
+    k.anchor = changed;
+    this._render();
+  }
+
+  _pointAnchor(list, k, { track, id, moment }) {
+    const target = this._targets(list, k).find((t) => t.track === track && t.id === id && t.moment === moment);
+    const minute = this._minuteOf(k);
+    const offset = target && minute !== undefined ? clamp(Math.round(minute - target.minute), -720, 720) : 0;
+    return { type: "point", track, id, moment, offset };
+  }
+
+  /** Turn the sun curve of a track into points that can each be changed. */
+  async _ownPoints(track) {
+    const draft = this._draft;
+    let result;
+    try {
+      result = await this._hass.callWS({
+        type: `${API}points`,
+        entry_id: this._entry,
+        profile: draft,
+        timeline_id: this._timeline,
+        date: this._date,
+        track,
+      });
+    } catch (err) {
+      this._toast(err.message);
+      return;
+    }
+    const { name, unit } = TRACKS[track];
+    const question = `Turn the sun curve of the ${name.toLowerCase()} into ${result.keyframes.length} own points? This is an approximation: at most ${Math.round(result.difference)} ${unit} off on this day, and up to ${Math.round(result.difference_year)} ${unit} at some moments in other seasons. “Sun curve all day” goes back.`;
+    if (!(await this._confirm(question, "Turn into points")) || this._draft !== draft) return;
+    this._remember();
+    this._replaceTrack(track, result.keyframes);
+    this._currentTimeline.scenes = result.scenes;
+    this._render();
+  }
+
+  // --- Dragging
+
   _pointerDown(event) {
-    const handle = event.target.closest?.("[data-kf], [data-moment]");
+    const handle = event.target.closest?.(".handle");
     if (!handle || event.button) return;
-    const entry = handle.dataset.entry ?? this._entry;
-    const kf = handle.dataset.kf ?? handle.dataset.curve;
+    const { list, id } = handle.dataset;
     if (!this._entry) {
-      this._group = { entry, timeline: this._activeTimeline(entry).id, keyframe: kf };
+      const { entry } = handle.dataset;
+      this._group = { entry, timeline: this._activeTimeline(entry).id, track: list, keyframe: id };
       this._together.clear();
       this._render();
       return;
     }
-    if (this._keyframe !== kf) {
-      this._keyframe = kf;
-      this._render();
-    }
-    // On a touch screen, a swipe scrolls: first hold the keyframe for a moment.
+    const active = { track: list, id, moment: handle.dataset.moment || null };
+    const point = this._pointOf(active);
+    if (!point) return;
+    const wasSelected = this._isActive(active);
+    const chart = handle.closest("[data-chart]");
+    // On a touch screen a swipe scrolls, unless it starts on the selected point
+    // or after holding a point for a moment.
     const touch = event.pointerType === "touch";
-    // Touch events keep going to the pressed element, also when it is redrawn.
-    const pressed = event.target;
-    const moment =
-      handle.dataset.moment &&
-      this._evaluated[entry].moments.find((m) => m.keyframe === kf && m.kind === handle.dataset.moment);
-    const begin = {
-      x: event.clientX,
-      y: event.clientY,
-      minute: (moment || this._evaluated[entry].keyframes.find((k) => k.id === kf)).minute,
-      before: clone(this._currentKeyframe),
-      active: !touch,
-    };
-    const hold = touch
-      ? setTimeout(() => {
+    const begin = { x: event.clientX, y: event.clientY, active: !touch || wasSelected };
+    const pane = this._scale[list === "scenes" ? "brightness" : list];
+    const perMinute = (this._scale.width - this._scale.left - this._scale.right) / 1440;
+    const perUnit = (pane.bottom - pane.top) / (pane.high - pane.low);
+    const track = TRACKS[list];
+    const k = this._currentTimeline[list].find((item) => item.id === id);
+    const before = clone({ k, sun: this._currentTimeline.sun });
+    const moment = active.moment && this._momentOf(list, id, active.moment);
+    let axes = null; // In which directions it moves, once that is clear.
+    let frame = 0;
+    let last = null;
+    const hold = begin.active
+      ? null
+      : setTimeout(() => {
           begin.active = true;
           navigator.vibrate?.(20);
-        }, 350)
-      : null;
-    const block = (e) => begin.active && e.preventDefault();
+        }, 250);
+    const svg = handle.closest("svg");
+    svg.classList.add("pressed");
+    // The chart is redrawn while dragging, but the element around it stays.
+    try {
+      chart.setPointerCapture(event.pointerId);
+    } catch {
+      // The pointer is already gone.
+    }
+    const block = (e) => begin.active && e.cancelable && e.preventDefault();
+
+    const update = () => {
+      frame = 0;
+      const drag = this._drag;
+      if (!drag || drag.dropped || !last) return;
+      const dx = last.x - begin.x;
+      const dy = last.y - begin.y;
+      // A drag goes one way, until it clearly goes the other way too.
+      const far = 28;
+      if (point.sideways && point.vertical && !(axes.x && axes.y)) {
+        if (!axes.x && Math.abs(dx) > far) axes = { ...axes, x: true, fromX: Math.sign(dx) * far };
+        if (!axes.y && Math.abs(dy) > far) axes = { ...axes, y: true, fromY: Math.sign(dy) * far };
+      }
+      const fine = last.shift ? 1 : 5;
+      let { minute, value } = point;
+      if (axes.x) minute = clamp(Math.round((point.minute + (dx - axes.fromX) / perMinute) / fine) * fine, 0, LAST);
+      if (axes.y) {
+        const step = last.shift && list === "color" ? 10 : track.step;
+        value = clamp(Math.round((point.value - (dy - axes.fromY) / perUnit) / step) * step, track.low, Math.min(track.high, pane.high));
+      }
+      // Start again from how it was, so that nothing adds up.
+      const timeline = this._currentTimeline;
+      const current = timeline[list].find((item) => item.id === id);
+      Object.assign(current, clone(before.k));
+      timeline.sun = clone(before.sun);
+      if (moment) {
+        if (axes.x) this._moveMoment(current, moment, minute - point.minute);
+        if (axes.y) value = this._setLevel(current, moment.level, value);
+      } else {
+        if (axes.x) this._move(current, minute - point.minute);
+        if (axes.y) this._setShownValue(list, current, value);
+      }
+      Object.assign(drag, { minute, value });
+      this._placeDrag();
+      this._evaluate(this._entry);
+    };
     const move = (e) => {
+      if (e.pointerId !== event.pointerId) return;
       const dx = e.clientX - begin.x;
       const dy = e.clientY - begin.y;
       if (!begin.active) {
         if (Math.hypot(dx, dy) > 10) end();
         return;
       }
-      if (!this._drag) {
-        if (Math.hypot(dx, dy) < 4) return;
+      if (!axes) {
+        if (Math.hypot(dx, dy) < 5) return;
+        const sideways = Math.abs(dx) >= Math.abs(dy);
+        const possible = (point.sideways && point.vertical) || (sideways ? point.sideways : point.vertical);
+        const hint = possible ? null : sideways ? "Moves up and down only" : "Moves in time only";
+        axes = { x: point.sideways && (sideways || !point.vertical), y: point.vertical && (!sideways || !point.sideways), fromX: 0, fromY: 0 };
         this._remember();
-        this._drag = true;
+        this._select(active.track, active.id, active.moment);
+        this._drag = { key: this._key(active), track: list, minute: point.minute, value: point.value, hint };
+        if (hint) setTimeout(() => this._drag && (this._drag.hint = null), 900);
+        this._drawChart(this._entry);
       }
-      const { left, right, top, bottom, width } = this._scale;
-      const step = e.shiftKey ? 1 : 5;
-      const k = this._currentKeyframe;
-      const minute = clamp(
-        Math.round((begin.minute + (dx / (width - left - right)) * 1440) / step) * step,
-        0,
-        LAST,
-      );
-      if (moment) {
-        k.look = clone(begin.before.look);
-        this._moveMoment(k, moment, Math.round(minute - begin.minute));
-        this._evaluate(entry);
-        return;
-      }
-      // A small sideways or vertical movement is not meant to change the other.
-      k.anchor = clone(begin.before.anchor);
-      if (Math.abs(dx) > 4) this._move(k, minute - begin.minute);
-      if (k.anchor.type === "clock") k.anchor.minute = Math.round(k.anchor.minute);
-      if (isLight(k) && Math.abs(dy) > 6) {
-        this._shown(k).brightness = clamp(
-          Math.round(this._shown(begin.before).brightness - (dy / (bottom - top)) * 100),
-          1,
-          100,
-        );
-      }
-      this._evaluate(entry);
+      last = { x: e.clientX, y: e.clientY, shift: e.shiftKey };
+      frame ||= requestAnimationFrame(update);
     };
-    const end = () => {
+    const end = (e) => {
+      if (e && e.pointerId !== event.pointerId) return;
       clearTimeout(hold);
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", end);
-      window.removeEventListener("pointercancel", end);
-      pressed.removeEventListener("touchmove", block);
-      if (this._drag) {
-        this._drag = false;
+      if (frame) {
+        cancelAnimationFrame(frame);
+        update();
+      }
+      chart.removeEventListener("pointermove", move);
+      chart.removeEventListener("pointerup", end);
+      chart.removeEventListener("pointercancel", end);
+      chart.removeEventListener("touchmove", block);
+      event.target.removeEventListener("touchmove", block);
+      svg.classList.remove("pressed");
+      if (svg.previousElementSibling) svg.remove();
+      if (this._drag && axes) {
+        const timeline = this._currentTimeline;
+        const moved = !same(before, { k: timeline[list].find((item) => item.id === id), sun: timeline.sun });
+        if (!moved) kept.undo.pop();
+        // It stays where it was dropped until the chart is calculated.
+        this._drag = moved ? { ...this._drag, dropped: true } : null;
+        this._render();
+      } else if (e?.type === "pointerup" && !wasSelected) {
+        this._select(active.track, active.id, active.moment);
         this._render();
       }
     };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", end);
-    window.addEventListener("pointercancel", end);
-    pressed.addEventListener("touchmove", block, { passive: false });
+    chart.addEventListener("pointermove", move);
+    chart.addEventListener("pointerup", end);
+    chart.addEventListener("pointercancel", end);
+    chart.addEventListener("touchmove", block, { passive: false });
+    // Touch events keep going to the pressed element, also when it is redrawn.
+    event.target.addEventListener("touchmove", block, { passive: false });
   }
 
   _keyDown(event) {
@@ -1771,38 +2423,42 @@ class LightTimelines extends HTMLElement {
       button.click();
       return;
     }
-    const point = target.closest?.("[data-moment]");
-    if (point && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
-      event.preventDefault();
-      const { curve, moment: kind } = point.dataset;
-      const moment = this._evaluated[this._entry].moments.find((m) => m.keyframe === curve && m.kind === kind);
-      this._keyframe = curve;
-      this._remember(`moment:${kind}`);
-      this._moveMoment(this._currentKeyframe, moment, event.key === "ArrowLeft" ? -5 : 5);
-      this._render();
-      return;
-    }
-    const handle = target.closest?.("[data-kf]");
+    const handle = target.closest?.(".handle");
     if (!handle) return;
-    const { entry, kf } = handle.dataset;
+    const { list, id, entry } = handle.dataset;
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      if (this._entry) this._keyframe = kf;
-      else this._group = { entry, timeline: this._activeTimeline(entry).id, keyframe: kf };
+      if (this._entry) this._select(list, id, handle.dataset.moment || null);
+      else this._group = { entry, timeline: this._activeTimeline(entry).id, track: list, keyframe: id };
       this._render();
       return;
     }
-    const step = { ArrowLeft: [-5, 0], ArrowRight: [5, 0], ArrowUp: [0, 5], ArrowDown: [0, -5] }[event.key];
-    if (!step || !this._entry) return;
+    const [x, y] = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[event.key] || [];
+    if (x === undefined || !this._entry) return;
     event.preventDefault();
-    if (this._keyframe !== kf) {
-      this._keyframe = kf;
-      this._render();
+    const active = { track: list, id, moment: handle.dataset.moment || null };
+    const point = this._pointOf(active);
+    if (!point) return;
+    if ((x && !point.sideways) || (y && !point.vertical)) {
+      this._toast(point.sideways ? "This point moves in time only." : point.vertical ? "This point moves up and down only." : "This point can’t be moved.");
+      return;
     }
-    this._edit((k) => {
-      this._move(k, step[0]);
-      if (isLight(k)) this._shown(k).brightness = clamp(this._shown(k).brightness + step[1], 1, 100);
-    }, `keys:${kf}`);
+    this._select(list, id, active.moment);
+    this._remember(`keys:${this._key(active)}`);
+    const k = this._current(list);
+    const minutes = x * (event.shiftKey ? 1 : 5);
+    const track = TRACKS[list];
+    const level = y && clamp(Math.round(point.value + y * (event.shiftKey ? track.step : track.key)), track.low, track.high);
+    if (active.moment) {
+      const moment = this._momentOf(list, id, active.moment);
+      if (x) this._moveMoment(k, moment, minutes);
+      else this._setLevel(k, moment.level, level);
+    } else if (x) {
+      this._move(k, minutes);
+    } else {
+      this._setShownValue(list, k, level);
+    }
+    this._render();
   }
 
   _toast(text) {
