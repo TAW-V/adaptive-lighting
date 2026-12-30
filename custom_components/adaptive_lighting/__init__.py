@@ -9,6 +9,7 @@ from homeassistant.const import CONF_SOURCE, MAJOR_VERSION, MINOR_VERSION, Platf
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import service
 
+from . import timeline_api
 from .config import CONFIG_SCHEMA as CONFIG_SCHEMA
 from .const import (
     ATTR_ADAPTIVE_LIGHTING_MANAGER,
@@ -28,10 +29,11 @@ from .switch import (
     handle_change_switch_settings,
     handle_set_manual_control_service,
 )
+from .timeline_store import async_get_timeline_store
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = [Platform.NUMBER, Platform.SWITCH]
+PLATFORMS = [Platform.NUMBER, Platform.SWITCH, Platform.SELECT]
 
 # HA 2026.11 expects config entry methods to return None on success; older
 # releases treat anything but a boolean as a failure.
@@ -75,6 +77,9 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
             schema=change_switch_settings_schema(),
         )
 
+    timeline_api.async_register_commands(hass)
+    await timeline_api.async_register_panel(hass)
+
     if DOMAIN in config:
         # Existing entries can start setup before their import flows finish.
         hass.data.setdefault(DOMAIN, {})["__yaml__"] = {
@@ -108,6 +113,7 @@ async def async_setup_entry(
         hass.async_create_task(hass.config_entries.async_remove(config_entry.entry_id))
         return _entry_result(ok=True)
 
+    await async_get_timeline_store(hass)
     data = hass.data.setdefault(DOMAIN, {})
 
     undo_listener = config_entry.add_update_listener(async_update_options)
@@ -125,6 +131,12 @@ async def async_setup_entry(
 async def async_update_options(hass: HomeAssistant, config_entry: ConfigEntry) -> None:
     """Update options."""
     await hass.config_entries.async_reload(config_entry.entry_id)
+
+
+async def async_remove_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> None:
+    """Forget the timelines of a removed profile."""
+    store = await async_get_timeline_store(hass)
+    await store.async_set(config_entry.entry_id, None)
 
 
 async def async_unload_entry(

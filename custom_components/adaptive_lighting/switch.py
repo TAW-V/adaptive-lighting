@@ -80,10 +80,12 @@ from homeassistant.core import (
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_platform, entity_registry, service
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_component import async_update_entity
 from homeassistant.helpers.event import (
     EventStateChangedData,
     async_call_later,
+    async_track_point_in_utc_time,
     async_track_state_change_event,
     async_track_time_interval,
 )
@@ -98,6 +100,7 @@ from homeassistant.util.color import (
     color_temperature_to_hs,
     color_temperature_to_rgb,
     color_temperature_to_rgbww,
+    color_xy_to_hs,
     color_xy_to_RGB,
     color_xy_to_temperature,
 )
@@ -214,6 +217,8 @@ from .helpers import (
     scene_state_matches,
     short_hash,
 )
+from .timeline import LightValue, SunTimes, TimelineEngine, kelvin_to_rgb
+from .timeline_store import SIGNAL_TIMELINE, TIMELINE_STORE
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterable, Mapping
@@ -224,6 +229,7 @@ if TYPE_CHECKING:
     from homeassistant.helpers.typing import NoEventData
 
     from .hass_utils import ServiceCallDispatch
+    from .timeline import Position
 
     class EventCallServiceData(TypedDict):
         """Payload of Home Assistant's service call event."""
@@ -1140,6 +1146,16 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         # `_schedule_scene_verify`).
         self._scene_verify_batches: set[_SceneVerifyBatch] = set()
 
+        # Keyframe timelines (see `timeline.py`); None: use the sun curve.
+        self._timeline: TimelineEngine | None = None
+        self._timeline_position: Position | None = None
+        # The scene/script of the timeline that owned the lights at the last update.
+        self._timeline_scene: str | None = None
+        self._timeline_checked: datetime.datetime = dt_util.utcnow()
+        self._remove_timeline_point: CALLBACK_TYPE = lambda: None
+        # Set while the timeline editor shows something on the lights.
+        self._timeline_preview = False
+
         # Set and unset tracker in async_turn_on and async_turn_off
         self.remove_listeners: list[CALLBACK_TYPE] = []
         self.remove_interval: CALLBACK_TYPE = lambda: None
@@ -1185,7 +1201,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         self._sleep_transition = data[CONF_SLEEP_TRANSITION]
         # Optional scene/script to activate on sleep mode instead of adapting lights.
         # `validate` turns the "None" sentinel into an actual `None`.
-        self._sleep_mode_scene: str | None = data[CONF_SLEEP_MODE_SCENE]
+        self._configured_sleep_mode_scene: str | None = data[CONF_SLEEP_MODE_SCENE]
         self._sleep_mode_scene_transition = data[CONF_SLEEP_MODE_SCENE_TRANSITION]
         self._sleep_mode_scene_verify_retries: int = data[
             CONF_SLEEP_MODE_SCENE_VERIFY_RETRIES
@@ -1327,6 +1343,14 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
     async def async_added_to_hass(self) -> None:
         """Call when entity about to be added to hass."""
         self._removed = False
+        self._load_timeline()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                SIGNAL_TIMELINE.format(self._config_entry.entry_id),
+                self._timeline_changed,
+            ),
+        )
         self._expand_light_groups()
         entry_id = self._config_entry.entry_id
         if (
@@ -1419,6 +1443,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             ),
         )
         self._expand_light_groups()
+        self._schedule_timeline_point()
 
     def _stagger_offset(self, adaptation_interval: timedelta) -> timedelta:
         """Return a stable relative delay to spread periodic updates.
@@ -1494,6 +1519,8 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
 
     def _remove_listeners(self) -> None:
         self._remove_interval_listener()
+        self._remove_timeline_point()
+        self._remove_timeline_point = lambda: None
         self._cancel_sleep_mode_scene_task()
         self._cancel_scene_verify()
 
@@ -1601,6 +1628,297 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             force=False,
         )
 
+    @property
+    def _sleep_mode_scene(self) -> str | None:
+        """The scene/script that can own the lights.
+
+        That is the configured `sleep_mode_scene` or, while a timeline is
+        followed, the scene/script of the current keyframe. Sleep mode always
+        uses the configured one.
+        """
+        if self._timeline is not None and not self.sleep_mode_switch.is_on:
+            return self._timeline_scene
+        return self._configured_sleep_mode_scene
+
+    def _get_settings(
+        self,
+        is_sleep: bool,
+        transition: float | None,
+    ) -> dict[str, Any]:
+        """Get the settings from the timeline, or else from the sun."""
+        settings: dict[str, Any] = self._sun_light_settings.get_settings(
+            is_sleep,
+            transition,
+        )
+        if self._timeline is None or is_sleep:
+            self._timeline_position = None
+            return settings
+        position = self._timeline.position(
+            dt_util.utcnow() + timedelta(seconds=transition or 0),
+        )
+        self._timeline_position = position
+        settings |= {
+            # Same meaning: a scene/script owns the lights.
+            "in_sleep_transition": position.scene is not None,
+            "timeline": position.current.timeline_name,
+            "timeline_scene": position.scene,
+        }
+        if position.scene is None:
+            settings |= self._timeline_values(position.value())
+        return settings
+
+    def _timeline_values(self, value: LightValue) -> dict[str, Any]:
+        """Convert a timeline value, applying the intensity dial to brightness."""
+        brightness = value.brightness
+        if self._intensity < 100:
+            sun = self._sun_light_settings
+            floor = (
+                sun.sleep_brightness
+                if sun.intensity_floor_is_sleep
+                else sun.min_brightness
+            )
+            brightness = floor + (brightness - floor) * self._intensity / 100
+        settings: dict[str, Any] = {
+            "brightness_pct": brightness,
+            "rgb_color": value.rgb,
+            "xy_color": (xy_color := color_RGB_to_xy(*value.rgb)),
+            "hs_color": color_xy_to_hs(*xy_color),
+            "force_rgb_color": value.kelvin is None,
+        }
+        # A light without color shows the closest color temperature.
+        kelvin = value.kelvin or max(
+            1000,
+            min(10000, round(color_xy_to_temperature(*xy_color))),
+        )
+        settings["color_temp_kelvin"] = kelvin
+        settings["color_temp_mired"] = 1000000 // kelvin
+        return settings
+
+    def _light_settings(
+        self,
+        light: str,
+        settings: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Get the settings of one light, which a timeline can set separately."""
+        settings = settings or self._settings
+        position = self._timeline_position
+        if position is None or position.scene or not position.differs_per_light:
+            return settings
+        return settings | self._timeline_values(position.value(light))
+
+    @property
+    def follows_timeline(self) -> bool:
+        """Whether a timeline replaces the sun curve."""
+        return self._timeline is not None
+
+    def lights_differ(self) -> bool:
+        """Whether the lights can need different settings at the moment."""
+        if self._timeline is None or self.sleep_mode_switch.is_on:
+            return False
+        return self._timeline.position(dt_util.utcnow()).differs_per_light
+
+    def create_timeline_engine(self, profile: dict[str, Any]) -> TimelineEngine:
+        """Create an engine for the stored timelines or for a draft of them."""
+        sun = SunTimes(
+            get_astral_observer(self.hass),
+            zoneinfo.ZoneInfo(self.hass.config.time_zone),
+        )
+        return TimelineEngine(profile, sun, self._scene_light_value)
+
+    def _load_timeline(self) -> None:
+        """Load the stored timelines of this profile."""
+        self._timeline = None
+        store = self.hass.data.get(TIMELINE_STORE)
+        profile = store.get(self._config_entry.entry_id) if store else None
+        if profile is not None:
+            engine = self.create_timeline_engine(profile)
+            if engine.enabled:
+                self._timeline = engine
+        self._timeline_checked = dt_util.utcnow()
+
+    async def _timeline_changed(self) -> None:
+        """Follow the changed timelines right away; manual control is kept."""
+        self._load_timeline()
+        # Start over with the scene, which may have changed too.
+        self._cancel_scene_verify()
+        self._sleep_scene_active = False
+        self._timeline_scene = None
+        for key in ("timeline", "timeline_scene"):
+            self._settings.pop(key, None)
+        if not self.is_on:
+            self.async_write_ha_state()
+            return
+        self._schedule_timeline_point()
+        self.manager.reset(*self.lights, reset_manual_control=False)
+        await self._update_attrs_and_maybe_adapt_lights(
+            context=self.create_context("timeline"),
+            transition=self.initial_transition,
+            force=True,
+        )
+
+    def _schedule_timeline_point(self) -> None:
+        """Update the lights when a keyframe starts or finishes.
+
+        The regular interval can be minutes, too coarse for a short fade, so the
+        lights are also updated a number of times during one.
+        """
+        self._remove_timeline_point()
+        self._remove_timeline_point = lambda: None
+        if self._timeline is None or not self.is_on or self._removed:
+            return
+        now = dt_util.utcnow()
+        position = self._timeline.position(now)
+        point = self._timeline.next_boundary(now)
+        if position.changing and position.next.scene is None:
+            length = (position.next.at - position.start).total_seconds()
+            # Lights that are still in a transition are skipped.
+            step = max(5.0, length / 20, self._transition + 2)
+            if step < self._interval.total_seconds():
+                point = min(point, now + timedelta(seconds=step))
+        self._remove_timeline_point = async_track_point_in_utc_time(
+            self.hass,
+            self._async_timeline_point,
+            max(point, now + timedelta(seconds=0.1)),
+        )
+
+    async def _async_timeline_point(self, _now: datetime.datetime) -> None:
+        """Handle a scheduled moment of the timeline."""
+        self._remove_timeline_point = lambda: None
+        if self._timeline is None or not self.is_on or self._removed:
+            return
+        now = dt_util.utcnow()
+        since, self._timeline_checked = self._timeline_checked, now
+        # Don't catch up on keyframes, e.g. after the system was asleep.
+        since = max(since, now - timedelta(minutes=2))
+        started = self._timeline.started_between(since, now)
+        self._schedule_timeline_point()
+        await self._update_attrs_and_maybe_adapt_lights(
+            context=self.create_context("interval"),
+            transition=self._transition,
+            force=False,
+        )
+        if (
+            any(occurrence.keyframe["auto_on"] for occurrence in started)
+            and not self.sleep_mode_switch.is_on
+            and not self._timeline_preview
+        ):
+            await self._timeline_auto_on()
+
+    async def _timeline_auto_on(self) -> None:
+        """Turn on the lights that are off, except manually controlled ones."""
+        lights = [
+            light
+            for light in self.lights
+            if (state := self.hass.states.get(light)) is not None
+            and state.state == STATE_OFF
+            and not self.manager.manual_control.get(light)
+        ]
+        _LOGGER.debug("%s: Timeline turns on %s", self._name, lights)
+        if not lights:
+            return
+        # The same context as the `apply` service, which also turns on lights.
+        context = self.create_context("service")
+        if self._timeline_scene is not None:
+            await self._activate_sleep_mode_scene(
+                context,
+                lights=lights,
+                include_off=True,
+            )
+            return
+        for light in lights:
+            await self._adapt_light(
+                light,
+                context=context,
+                transition=self.initial_transition,
+                force=True,
+            )
+
+    def timeline_service_data(
+        self,
+        light: str,
+        position: Position,
+        transition: float,
+    ) -> ServiceData:
+        """Create a `light.turn_on` call for the timeline editor's preview."""
+        previous = self._settings, self._timeline_position
+        try:
+            self._timeline_position = position
+            self._settings = self._timeline_values(position.value(light))
+            state = self.hass.states.get(light)
+            assert state is not None
+            features = _supported_features(state)
+            data: ServiceData = {ATTR_ENTITY_ID: light}
+            if "transition" in features:
+                data[ATTR_TRANSITION] = transition
+            if "brightness" in features:
+                data[ATTR_BRIGHTNESS] = round(
+                    255 * self._settings["brightness_pct"] / 100,
+                )
+            data |= self._color_adaptation_target(
+                state,
+                features,
+                self._prefer_rgb_color,
+                0,
+            )
+            return data
+        finally:
+            self._settings, self._timeline_position = previous
+
+    def _scene_light_value(self, scene: str, light: str | None) -> LightValue | None:
+        """Get what a light shows in a scene, to blend from there."""
+        states = self._scene_states(scene)
+        if light is None or not states:
+            return None
+        for state in self._scene_targets(states, [light]).get(light, []):
+            attributes = state.attributes
+            brightness = attributes.get(ATTR_BRIGHTNESS)
+            if state.state != STATE_ON or not brightness:
+                continue
+            brightness = max(1.0, brightness / 255 * 100)
+            kelvin = attributes.get(ATTR_COLOR_TEMP_KELVIN)
+            if attributes.get(ATTR_COLOR_MODE) == ColorMode.COLOR_TEMP and kelvin:
+                return LightValue(brightness, kelvin, kelvin_to_rgb(kelvin))
+            if (xy := attributes.get(ATTR_XY_COLOR)) is not None:
+                return LightValue(brightness, None, color_xy_to_RGB(*xy))
+            if (rgb := attributes.get(ATTR_RGB_COLOR)) is not None:
+                return LightValue(brightness, None, tuple(rgb))
+        return None
+
+    def _sync_timeline_scene(self) -> bool:
+        """Follow the timeline from one scene/script to another, or to none.
+
+        Returns whether the lights are handed back to Adaptive Lighting. Unlike
+        at the end of the `transition_until_sleep` regime, manually controlled
+        lights then stay so, except after a script, whose own changes can't be
+        told apart from manual ones.
+        """
+        position = self._timeline_position
+        if position is None and self.sleep_mode_switch.is_on:
+            return False
+        previous = self._timeline_scene
+        self._timeline_scene = position.scene if position is not None else None
+        if previous is None or previous == self._timeline_scene:
+            return False
+        self._cancel_scene_verify()
+        self._sleep_scene_active = False
+        if self._timeline_scene is not None:
+            return False
+        self.manager.reset(
+            *self.lights,
+            reset_manual_control=previous.startswith("script."),
+        )
+        return True
+
+    def _scene_transition(self) -> float | None:
+        """Get the transition of a scene that starts to own the lights."""
+        if self._timeline_scene is None or self.sleep_mode_switch.is_on:
+            return self._sleep_mode_scene_transition or None
+        position = self._timeline_position
+        if position is None or not position.changing:
+            return None  # The keyframe has passed.
+        remaining = (position.next.at - dt_util.utcnow()).total_seconds()
+        return round(max(0.0, remaining), 1) or None
+
     async def prepare_adaptation_data(
         self,
         light: str,
@@ -1639,10 +1957,12 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             return None
 
         # Keep the profile settings independent of individual light capabilities.
-        self._settings = self._sun_light_settings.get_settings(
-            self.sleep_mode_switch.is_on,
-            transition,
-        )
+        self._settings = self._get_settings(self.sleep_mode_switch.is_on, transition)
+
+        if self._timeline_preview or (
+            self._timeline_position is not None and self._timeline_position.scene
+        ):
+            return None
 
         # In sleep mode or the transition_until_sleep regime the scene/script
         # owns the lights, so don't proactively adapt them (e.g. on
@@ -1666,7 +1986,9 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             service_data[ATTR_TRANSITION] = transition
 
         if "brightness" in features and adapt_brightness:
-            brightness = round(255 * self._settings["brightness_pct"] / 100)
+            brightness = round(
+                255 * self._light_settings(light)["brightness_pct"] / 100,
+            )
             service_data[ATTR_BRIGHTNESS] = brightness
 
         if adapt_color:
@@ -1721,17 +2043,16 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         self,
         prefer_rgb_color: bool,
         *,
+        light: str,
         transition: int | None = None,
     ) -> bool:
         """Check RGB preference using prepared settings or a fresh prediction."""
         if prefer_rgb_color or self._sleep_rgb_active:
             return True
-        settings = self._settings
+        settings = None
         if transition is not None:
-            settings = self._sun_light_settings.get_settings(
-                self.sleep_mode_switch.is_on,
-                transition,
-            )
+            settings = self._get_settings(self.sleep_mode_switch.is_on, transition)
+        settings = self._light_settings(light, settings)
         return bool(settings["force_rgb_color"])
 
     def _uses_planckian_xy(self, features: set[str], prefer_rgb_color: bool) -> bool:
@@ -1751,7 +2072,8 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         transition: int,
     ) -> ServiceData:
         """Select a native color target from the current adaptation settings."""
-        use_rgb = self._prefers_rgb_color(prefer_rgb_color)
+        light_settings = self._light_settings(state.entity_id)
+        use_rgb = self._prefers_rgb_color(prefer_rgb_color, light=state.entity_id)
         if "color_temp" in features and not (use_rgb and "color" in features):
             _LOGGER.debug(
                 "%s: Setting color_temp of light %s",
@@ -1760,7 +2082,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             )
             return {
                 ATTR_COLOR_TEMP_KELVIN: _clamp_color_temp_kelvin(
-                    self._settings["color_temp_kelvin"],
+                    light_settings["color_temp_kelvin"],
                     state,
                 ),
             }
@@ -1773,7 +2095,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             )
             return {
                 ATTR_XY_COLOR: color_temperature_to_planckian_xy(
-                    self._settings["color_temp_kelvin"],
+                    light_settings["color_temp_kelvin"],
                 ),
             }
         if "color" in features:
@@ -1782,8 +2104,12 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
                 self._name,
                 state.entity_id,
             )
-            settings = self._settings
-            if planckian_xy and settings["force_rgb_color"]:
+            settings = light_settings
+            if (
+                planckian_xy
+                and settings["force_rgb_color"]
+                and self._timeline_position is None
+            ):
                 # Blending requires RGB, but only native XY recipients use the
                 # Planckian white point as the starting color.
                 settings = replace(
@@ -1942,6 +2268,9 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         Unlike `_in_transition_until_sleep_scene_regime` this doesn't rely on the
         settings of the last update, which may predate the start of the regime.
         """
+        if self._timeline is not None and not self.sleep_mode_switch.is_on:
+            moment = dt_util.utcnow() + timedelta(seconds=transition or 0)
+            return self._timeline.position(moment).scene is not None
         if self._sleep_mode_scene is None:
             return False
         if self.sleep_mode_switch.is_on:
@@ -1989,11 +2318,12 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         `_update_attrs_and_maybe_adapt_lights`. Returns whether the scene owns
         the lights (so they should not be adapted).
         """
-        if self._sleep_mode_scene is None:
+        if self._sleep_mode_scene is None and self._timeline is None:
             return False
         self._settings.update(
-            self._sun_light_settings.get_settings(self.sleep_mode_switch.is_on, None),
+            self._get_settings(self.sleep_mode_switch.is_on, None),
         )
+        self._sync_timeline_scene()
         return await self._maybe_handle_sleep_scene(context)
 
     async def _maybe_handle_sleep_scene(
@@ -2141,7 +2471,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             )
         else:
             if self.is_on:
-                self._settings = self._sun_light_settings.get_settings(
+                self._settings = self._get_settings(
                     self.sleep_mode_switch.is_on,
                     transition=None,
                 )
@@ -2192,17 +2522,18 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         )
         assert self.is_on
         self._settings.update(
-            self._sun_light_settings.get_settings(
-                self.sleep_mode_switch.is_on,
-                transition,
-            ),
+            self._get_settings(self.sleep_mode_switch.is_on, transition),
         )
         self.async_write_ha_state()
+        if self._timeline_preview:
+            return  # The timeline editor is using the lights.
 
         # Leaving the transition_until_sleep regime (sunrise) after the scene/script
         # owned the lights: hand control back to Adaptive Lighting and force-adapt
         # all lights (not only the one that triggered this call).
-        handed_back = self._maybe_hand_back_from_sleep_scene()
+        handed_back = (
+            self._sync_timeline_scene() or self._maybe_hand_back_from_sleep_scene()
+        )
         force = force or handed_back
         lights = None if handed_back else lights
 
@@ -2503,11 +2834,15 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         (scripts, or scenes from other integrations).
         """
         assert self._sleep_mode_scene is not None
-        if self._sleep_mode_scene.split(".", 1)[0] != "scene":
+        return self._scene_states(self._sleep_mode_scene)
+
+    def _scene_states(self, scene: str) -> dict[str, State] | None:
+        """Get the stored target states of a scene, if available."""
+        if scene.split(".", 1)[0] != "scene":
             return None
         component = self.hass.data.get("scene")
         get_entity = getattr(component, "get_entity", None)
-        entity = get_entity(self._sleep_mode_scene) if get_entity else None
+        entity = get_entity(scene) if get_entity else None
         states = getattr(getattr(entity, "scene_config", None), "states", None)
         return states or None
 
@@ -2517,6 +2852,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         transition: float | None = None,
         lights: list[str] | None = None,
         only_mismatching: bool = False,
+        include_off: bool = False,
     ) -> None:
         """Activate the configured sleep-mode scene or run the script.
 
@@ -2540,6 +2876,8 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         restricted to some lights, so they run as a whole as long as at least
         one light is on.
 
+        Only a timeline keyframe that turns on the lights uses `include_off`.
+
         Afterwards the applied states are verified (see
         `_schedule_scene_verify`).
         """
@@ -2547,11 +2885,11 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         entity_id = self._sleep_mode_scene
         domain = entity_id.split(".", 1)[0]
         if transition is None and domain == "scene":
-            transition = self._sleep_mode_scene_transition or None
+            transition = self._scene_transition()
         all_lights = self._resolve_lights()
         candidates = all_lights if lights is None else lights
         on_lights = self._without_lights_turning_off(
-            [light for light in candidates if is_on(self.hass, light)],
+            [light for light in candidates if include_off or is_on(self.hass, light)],
             context,
         )
         if not on_lights:
@@ -3396,7 +3734,16 @@ class AdaptiveLightingManager:
         has_intercepted = False  # Can only intercept a turn_on call once
         partitions = None
         replay_in_parallel = False
-        for switch, _entity_ids in switch_to_eids.items():
+        for switch, _entity_ids in [
+            group
+            for owner, eids in switch_to_eids.items()
+            # Lights with their own timeline settings need separate commands.
+            for group in (
+                [(owner, [eid]) for eid in eids]
+                if len(eids) > 1 and owner.lights_differ()
+                else [(owner, eids)]
+            )
+        ]:
             transition = original_params.get(
                 ATTR_TRANSITION,
                 switch.initial_transition,
@@ -3414,6 +3761,7 @@ class AdaptiveLightingManager:
                 planckian_xy
                 or switch._prefers_rgb_color(
                     switch._prefer_rgb_color,
+                    light=_entity_ids[0],
                     transition=transition,
                 )
             )
@@ -3584,7 +3932,11 @@ class AdaptiveLightingManager:
         }
         # prepare_adaptation_data has refreshed the settings for the shared command.
         partition_native_colors = LightControlAttributes.COLOR in axes and (
-            planckian_xy or switch._prefers_rgb_color(switch._prefer_rgb_color)
+            planckian_xy
+            or switch._prefers_rgb_color(
+                switch._prefer_rgb_color,
+                light=data[ATTR_ENTITY_ID][0],
+            )
         )
 
         shared_targets: list[str] = []

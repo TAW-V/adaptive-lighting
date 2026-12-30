@@ -347,6 +347,11 @@
       "intensity": {
         "name": "Intensity"
       }
+    },
+    "select": {
+      "timeline": {
+        "name": "Timeline"
+      }
     }
   }
 }
