@@ -441,7 +441,10 @@ async def test_select(hass, freezer):
 async def test_removing_the_profile_removes_its_timelines(hass, freezer, hass_storage):
     switch = await setup_timeline(hass, freezer)
     entry_id = switch._config_entry.entry_id
-    assert entry_id in hass_storage["adaptive_lighting.timelines"]["data"]["profiles"]
+    assert (
+        entry_id
+        in hass_storage["adaptive_lighting.timeline_tracks"]["data"]["profiles"]
+    )
     await hass.config_entries.async_remove(entry_id)
     await hass.async_block_till_done()
     assert hass.data[TIMELINE_STORE].get(entry_id) is None
@@ -505,14 +508,17 @@ async def test_evaluate_and_year(hass, freezer, client):
         "date": DATE.isoformat(),
     }
     result = (await ws(client, "evaluate", **draft))["result"]
-    assert [kf["id"] for kf in result["keyframes"]] == ["morning", "noon", "evening"]
-    assert result["keyframes"][2]["start"] == 21 * 60 - 6
+    for day in result["tracks"].values():
+        assert [kf["id"] for kf in day["keyframes"]] == ["morning", "noon", "evening"]
+        assert day["keyframes"][2]["start"] == 21 * 60 - 6
     samples = {sample["minute"]: sample for sample in result["samples"]}
     assert samples[600]["brightness"] == 20
     assert samples[1300]["scene"] == "scene.bedtime"
     assert samples[1300]["rgb"] is None  # This scene doesn't set a color.
     assert samples[0]["scene"] == "scene.bedtime"  # Since the evening before.
-    result = (await ws(client, "year", keyframe_id="noon", **draft))["result"]
+    result = (await ws(client, "year", track="color", keyframe_id="noon", **draft))[
+        "result"
+    ]
     assert {minute for _, minute in result} == {720}
     result = await ws(client, "evaluate", **{**draft, "timeline_id": "other"})
     assert not result["success"]
@@ -614,7 +620,7 @@ async def test_overlaps_are_found_per_day(hass, freezer, client):
         timeline_id="daily",
         date=DATE.isoformat(),
     )
-    assert result["result"]["overlaps"] == ["b"]
+    assert result["result"]["tracks"]["color"]["overlaps"] == ["b"]
 
 
 async def test_panel_is_only_added_with_a_frontend(hass):

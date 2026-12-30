@@ -70,7 +70,7 @@ https://github.com/basnijholt/adaptive-lighting/assets/6897215/68908f7d-fbf1-499
 - **Adapt on turn-on and throughout the day.** By default, Adaptive Lighting intercepts Home Assistant's `light.turn_on` calls to set brightness and color immediately. It then adjusts lights that are on at a regular interval. Use `only_once` if you only want the initial adjustment.
 - **Use separate profiles.** Give each room or group of lights its own brightness range, color temperatures, and sleep settings.
 - **Keep manual control.** Pause adaptation when you or an automation changes a light, then resume when you're ready.
-- **Or draw your own day.** The **Light timelines** panel shows the sun curve of a profile and lets you change it, or replace a part of the day with keyframes at fixed times or relative to the sun, including Home Assistant scenes. See [Timelines](docs/advanced/timelines.md).
+- **Or draw your own day.** The **Light timelines** panel shows the sun curve of a profile and lets you change it, with separate tracks for brightness and temperature, or use your own points at fixed times, relative to the sun or to each other, and Home Assistant scenes. See [Timelines](docs/advanced/timelines.md).
 
 Each profile creates four switches and an optional intensity dial. For a new profile named `living_room`, the default entity IDs are:
 

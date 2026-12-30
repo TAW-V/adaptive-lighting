@@ -218,7 +218,13 @@ from .helpers import (
     short_hash,
 )
 from .timeline import Curve, LightValue, SunTimes, TimelineEngine, kelvin_to_rgb
-from .timeline_store import CURVE_OPTIONS, SIGNAL_TIMELINE, TIMELINE_STORE
+from .timeline_store import (
+    CURVE_OPTIONS,
+    SHARED_OPTIONS,
+    SIGNAL_TIMELINE,
+    TIMELINE_STORE,
+    TRACK_OPTIONS,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterable, Mapping
@@ -229,7 +235,7 @@ if TYPE_CHECKING:
     from homeassistant.helpers.typing import NoEventData
 
     from .hass_utils import ServiceCallDispatch
-    from .timeline import Position
+    from .timeline import Options, Position
 
     class EventCallServiceData(TypedDict):
         """Payload of Home Assistant's service call event."""
@@ -255,6 +261,11 @@ except ImportError:  # `get_astral_observer` was added in HA 2026.7
 
 # The options that have another name in `SunLightSettings`.
 CURVE_FIELDS = {CONF_ADAPT_UNTIL_SLEEP: "adapt_until_sleep"}
+# The options that the sun curves of both tracks of a timeline need.
+_COMMON_CURVE_OPTIONS = (
+    *SHARED_OPTIONS,
+    *(key for key in TRACK_OPTIONS["brightness"] if key in TRACK_OPTIONS["color"]),
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1156,8 +1167,8 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         self._timeline_scene: str | None = None
         # The same, also when that is the scene of the sun curve in a timeline.
         self._timeline_owner: str | None = None
-        # The options of the sun curve that the timeline followed at that update.
-        self._timeline_curve: dict[str, Any] | None = None
+        # The options of the sun curves that the timeline followed at that update.
+        self._timeline_curve: tuple[Options, Options] | None = None
         self._timeline_checked: datetime.datetime = dt_util.utcnow()
         self._remove_timeline_point: CALLBACK_TYPE = lambda: None
         # Set while the timeline editor shows something on the lights.
@@ -1700,7 +1711,38 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         if self._timeline is None:
             return None
         position = self._timeline_position or self._timeline.position(dt_util.utcnow())
-        return None if position.curve is None else self._curve(position.curve)
+        return None if position.curve is None else self._color_curve(position.curve)
+
+    def _color_curve(self, options: tuple[Options, Options]) -> Curve:
+        """Get the sun curve of the color, or of both tracks if one can do it."""
+        brightness, color = options
+        if self._same_curve_times(options):
+            color = {**color, **brightness}
+        return self._curve(color)
+
+    @staticmethod
+    def _same_curve_times(options: tuple[Options, Options]) -> bool:
+        """Whether one calculation is enough for the curves of both tracks."""
+        brightness, color = options
+        return all(
+            (key in brightness) == (key in color)
+            and brightness.get(key) == color.get(key)
+            for key in _COMMON_CURVE_OPTIONS
+        )
+
+    def _curve_values(
+        self,
+        options: tuple[Options, Options],
+        moment: datetime.datetime,
+    ) -> dict[str, Any]:
+        """Calculate the sun curves of the brightness and the color."""
+        color = self._color_curve(options).settings
+        values = color.brightness_and_color(moment, is_sleep=False)
+        if not self._same_curve_times(options):
+            brightness = self._curve(options[0]).settings
+            own = brightness.brightness_and_color(moment, is_sleep=False)
+            values["brightness_pct"] = own["brightness_pct"]
+        return values
 
     def _followed_sun_settings(self) -> SunLightSettings | None:
         """Get the sun-based settings in use; None for values of keyframes."""
@@ -1723,17 +1765,16 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         )
         self._timeline_position = position
         if position.curve is not None:
-            curve = self._curve(position.curve)
             return {
-                **curve.settings.brightness_and_color(position.moment, is_sleep),
-                "timeline": position.current.timeline_name,
+                **self._curve_values(position.curve, position.moment),
+                "timeline": position.timeline_name,
                 "timeline_scene": position.scene,
             }
         settings: dict[str, Any] = {
             **self._sun_light_settings.get_settings(is_sleep, transition),
             # Same meaning: a scene/script owns the lights.
             "in_sleep_transition": position.scene is not None,
-            "timeline": position.current.timeline_name,
+            "timeline": position.timeline_name,
             "timeline_scene": position.scene,
         }
         if position.scene is None:
@@ -1856,8 +1897,10 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
                 now + timedelta(hours=6),
             )
             return
-        if position.changing and position.next.scene is None:
-            length = (position.next.at - position.start).total_seconds()
+        for track in position.tracks:
+            if not track.gradual:
+                continue
+            length = (track.next.at - track.start).total_seconds()
             # Lights that are still in a transition are skipped.
             step = max(5.0, length / 20, self._transition + 2)
             if step < self._interval.total_seconds():
@@ -1938,11 +1981,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             if position.curve is None:
                 self._settings = self._timeline_values(position.value(light))
             else:
-                curve = self._curve(position.curve)
-                self._settings = curve.settings.brightness_and_color(
-                    position.moment,
-                    is_sleep=False,
-                )
+                self._settings = self._curve_values(position.curve, position.moment)
             state = self.hass.states.get(light)
             assert state is not None
             features = _supported_features(state)
@@ -2021,9 +2060,9 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         if (curve := self._followed_curve()) is not None:
             return curve.scene_transition or None
         position = self._timeline_position
-        if position is None or not position.changing:
+        if position is None or position.scene_at is None:
             return None  # The keyframe has passed.
-        remaining = (position.next.at - dt_util.utcnow()).total_seconds()
+        remaining = (position.scene_at - dt_util.utcnow()).total_seconds()
         return round(max(0.0, remaining), 1) or None
 
     async def prepare_adaptation_data(

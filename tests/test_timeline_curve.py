@@ -55,7 +55,9 @@ from homeassistant.components.adaptive_lighting.timeline import (
 from homeassistant.components.adaptive_lighting.timeline_store import (
     CURVE_OPTIONS,
     PROFILE_SCHEMA,
+    SHARED_OPTIONS,
     TIMELINE_STORE,
+    TRACK_OPTIONS,
 )
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
@@ -502,7 +504,7 @@ async def test_own_keyframes_for_part_of_the_day(switch):
     )
     for hour, minute in ((6, 0), (9, 49), (15, 0), (18, 0), (21, 40)):
         position = engine.position(at(hour, minute))
-        assert position.curve == {}
+        assert position.curve == ({}, {})
         value = position.value()
         assert (value.brightness, value.kelvin) == curve_value(switch, position.moment)
     # Halfway a fade, half of the curve at that moment.
@@ -529,7 +531,7 @@ async def test_blend_out_of_the_curve_is_limited(switch):
         keyframe("a", clock(720), light(10)),
     )
     start = at(12) - datetime.timedelta(minutes=MAX_BLEND_OUT)
-    assert engine.position(start - datetime.timedelta(minutes=1)).curve == {}
+    assert engine.position(start - datetime.timedelta(minutes=1)).curve == ({}, {})
     assert engine.position(start).value().brightness == curve_value(switch, start)[0]
     assert engine.position(at(11, 59)).value().brightness < 14
     # Back at midnight: the scene owns the lights then, so it starts at once.
@@ -622,8 +624,11 @@ async def test_new_timeline_is_the_curve(hass, freezer, client):  # noqa: F811
     switch, _ = await setup_lights_and_switch(hass, PROFILES["linear"])
     entry_id = switch._config_entry.entry_id
     created = (await ws(client, "import", entry_id=entry_id))["result"]
-    (kf,) = created["timelines"][0]["keyframes"]
-    assert kf["look"] == {"type": "sun", "settings": {}}
+    day = created["timelines"][0]
+    for track in ("brightness", "color"):
+        (kf,) = day[track]
+        assert kf["look"] == {"type": "sun", "settings": {}}
+    assert day["scenes"] == []
     assert (await ws(client, "save", entry_id=entry_id, profile=created))["success"]
     (item,) = (await ws(client, "list"))["result"]["profiles"]
     assert set(item["curve"]) == set(CURVE_OPTIONS)
@@ -631,12 +636,16 @@ async def test_new_timeline_is_the_curve(hass, freezer, client):  # noqa: F811
     assert item["curve"][CONF_BRIGHTNESS_MODE_TIME_DARK] == 1800
     assert item["curve"][CONF_MIN_SUNSET_TIME] is None
     # Everything the list gives is a valid setting.
-    kf["look"]["settings"] = item["curve"]
+    options = item["curve"]
+    day["sun"] = {k: options[k] for k in SHARED_OPTIONS}
+    for track in ("brightness", "color"):
+        settings = {k: options[k] for k in TRACK_OPTIONS[track]}
+        day[track][0]["look"]["settings"] = settings
     result = await ws(client, "save", entry_id=entry_id, profile=created)
-    assert result["result"]["timelines"][0]["keyframes"][0]["look"] == kf["look"]
+    assert result["result"] == created
 
 
-async def moments(client, switch, look, date=DAY):  # noqa: F811
+async def moments(client, switch, look, date=DAY, track="brightness"):  # noqa: F811
     day = timeline([keyframe("curve", clock(0), look, "fade")])
     result = await ws(
         client,
@@ -647,7 +656,7 @@ async def moments(client, switch, look, date=DAY):  # noqa: F811
         date=date.isoformat(),
     )
     assert result["success"], result
-    return {m["kind"]: m for m in result["result"]["moments"]}
+    return {m["kind"]: m for m in result["result"]["tracks"][track]["moments"]}
 
 
 async def test_moments_of_the_curve(hass, freezer, client, switch):  # noqa: F811
@@ -667,27 +676,48 @@ async def test_moments_of_the_curve(hass, freezer, client, switch):  # noqa: F81
     assert found["sunset"]["minute"] == 21 * 60
     assert found["sunset"]["option"] == CONF_MIN_SUNSET_TIME
     assert found["scene"]["minute"] == 21 * 60 + 30
-    for kind, moment in found.items():
-        value = moment["value"]
-        if isinstance(value, str):
-            hour, minute, _ = value.split(":")
-            value = f"{hour}:{int(minute) + 10}:00"
-        else:
-            value += 10 * moment["step"]
-        look = sun_look(**{moment["option"]: value})
-        moved = await moments(client, switch, look, winter)
-        assert moved[kind]["minute"] == pytest.approx(moment["minute"] + 10, abs=0.2)
-    # Not what an own keyframe hides, nor what the profile doesn't have.
-    found = await moments(client, switch, sun_look(evening_brightness=0), winter)
-    assert "evening" in found  # Its color is still there.
-    found = await moments(
-        client,
-        switch,
-        sun_look(evening_brightness=0, evening_color_temp=0, sleep_mode_scene=None),
-        winter,
-    )
+    warm = await moments(client, switch, sun_look(), winter, "color")
+    assert list(warm) == [
+        "sunrise",
+        "noon",
+        "evening",
+        "evening_full",
+        "sunset",
+        "scene",
+    ]
+    assert warm["scene"]["option"] is None  # The brightness decides about it.
+    assert warm["noon"]["option"] is None
+    for track, items in (("brightness", found), ("color", warm)):
+        for kind, moment in items.items():
+            if (value := moment["value"]) is None:
+                continue
+            if isinstance(value, str):
+                hour, minute, _ = value.split(":")
+                value = f"{hour}:{int(minute) + 10}:00"
+            else:
+                value += 10 * moment["step"]
+            look = sun_look(**{moment["option"]: value})
+            moved = await moments(client, switch, look, winter, track)
+            assert moved[kind]["minute"] == pytest.approx(
+                moment["minute"] + 10,
+                abs=0.2,
+            )
+    assert {kind: m["level"] for kind, m in found.items()} == {
+        "sunrise": None,
+        "bright": CONF_MAX_BRIGHTNESS,
+        "evening": CONF_MAX_BRIGHTNESS,
+        "evening_full": CONF_EVENING_BRIGHTNESS,
+        "dimming": CONF_EVENING_BRIGHTNESS,  # It has been evening for hours.
+        "sunset": None,
+        "scene": None,
+    }
+    # Not what an own keyframe hides, nor what the track doesn't have.
+    look = sun_look(evening_brightness=0, sleep_mode_scene=None)
+    found = await moments(client, switch, look, winter)
     assert "evening" not in found
     assert "scene" not in found
+    assert "dimmed" in found
+    assert "evening" in await moments(client, switch, look, winter, "color")
 
 
 @pytest.mark.parametrize(
@@ -751,7 +781,7 @@ def test_tanh_pace():
 def test_curve_needs_a_keyframe_of_its_own():
     """A stored timeline without the new parts is still valid and the same."""
     old = {"timelines": [timeline([keyframe("s", clock(9), scene("scene.x"))])]}
-    assert PROFILE_SCHEMA(old)["timelines"][0]["keyframes"][0]["look"] == scene(
+    assert PROFILE_SCHEMA(old)["timelines"][0]["scenes"][0]["look"] == scene(
         "scene.x",
     )
     with pytest.raises(vol.Invalid):

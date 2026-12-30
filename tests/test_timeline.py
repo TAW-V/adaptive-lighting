@@ -227,12 +227,13 @@ def test_weekdays_and_selection():
 def test_following_the_sun_less(follow):
     kf = keyframe("a", sun("sunset", follow=follow), light(50))
     subject = engine(timeline([kf]))
-    kf = subject.timelines[0]["keyframes"][0]
-    low, high = subject.span(kf, 2026)
+    day = subject.timelines[0]
+    kf = day["brightness"][0]
+    low, high = subject.span(day, kf, 2026)
     full_low, full_high = SUN.year_range("sunset", 0, 2026)
     assert high - low == pytest.approx((full_high - full_low) * follow / 100)
-    summer = subject.minute_on(kf, datetime.date(2026, 6, 21))
-    winter = subject.minute_on(kf, datetime.date(2026, 12, 14))
+    summer = subject.minute_on(day, kf, datetime.date(2026, 6, 21))
+    winter = subject.minute_on(day, kf, datetime.date(2026, 12, 14))
     assert (summer > winter) is (follow > 0)
 
 
@@ -248,11 +249,12 @@ def test_offset_and_limits():
             ],
         ),
     )
-    kf = subject.timelines[0]["keyframes"][0]
-    assert subject.minute_on(kf, datetime.date(2026, 12, 21)) == 17 * 60
-    assert subject.minute_on(kf, datetime.date(2026, 6, 21)) == 20 * 60
+    day = subject.timelines[0]
+    kf = day["brightness"][0]
+    assert subject.minute_on(day, kf, datetime.date(2026, 12, 21)) == 17 * 60
+    assert subject.minute_on(day, kf, datetime.date(2026, 6, 21)) == 20 * 60
     march = datetime.date(2026, 3, 20)
-    assert subject.minute_on(kf, march) == pytest.approx(
+    assert subject.minute_on(day, kf, march) == pytest.approx(
         SUN.minute("sunset", 0, march) - 30,
     )
 
@@ -268,7 +270,11 @@ def test_keyframes_never_change_order():
         ),
     )
     for month in range(1, 13):
-        minutes = subject.minutes(subject.timelines[0], datetime.date(2026, month, 21))
+        minutes = subject.minutes(
+            subject.timelines[0],
+            "color",
+            datetime.date(2026, month, 21),
+        )
         assert [kf["id"] for kf, _ in minutes] == ["sunset", "late"]
         assert minutes[0][1] < minutes[1][1]
 
@@ -312,7 +318,8 @@ def test_started_between():
         o.keyframe["id"] for o in subject.started_between(at(7, 49), at(7, 50))
     ] == [
         "a",
-    ]
+        "a",
+    ]  # In both tracks.
     assert subject.started_between(at(7, 50), at(7, 51)) == []
 
 
