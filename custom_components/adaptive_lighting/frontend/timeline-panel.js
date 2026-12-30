@@ -26,6 +26,28 @@ const EASINGS = {
   ease_in: "Slow start",
   ease_out: "Slow end",
   ease_in_out: "Slow start and end",
+  tanh: "Smooth, like Adaptive Lighting (tanh)",
+};
+const MODES = {
+  default: "Default: full by day, dims after sunset",
+  linear: "Linear: dims evenly around sunset",
+  tanh: "Smooth (tanh): dims around sunset, slow start and end",
+};
+const COLOR_MODES = {
+  default: "Default: follows the height of the sun",
+  linear: "Linear: changes evenly around sunrise and sunset",
+  tanh: "Smooth (tanh): around sunrise and sunset, slow start and end",
+};
+// The moments of a sun curve, in the words of its settings.
+const MOMENTS = {
+  sunrise: "Sunrise",
+  bright: "Full brightness",
+  evening: "Evening starts",
+  evening_full: "Evening",
+  dimming: "Dimming starts",
+  sunset: "Sunset of the curve",
+  dimmed: "Dimmed",
+  scene: "Scene starts",
 };
 const LAST = 1439;
 const PLAY_SECONDS = 60;
@@ -54,6 +76,8 @@ const css = (rgb) => (rgb ? `rgb(${rgb.join(",")})` : "var(--secondary-text-colo
 const toHex = (rgb) => `#${rgb.map((v) => v.toString(16).padStart(2, "0")).join("")}`;
 const fromHex = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
 const isScene = (keyframe) => keyframe.look.type === "scene";
+const isCurve = (keyframe) => keyframe.look.type === "sun";
+const isLight = (keyframe) => keyframe.look.type === "light";
 
 const STYLE = `
 :host { display:block; min-height:100vh; background:var(--primary-background-color);
@@ -66,7 +90,7 @@ header { position:sticky; top:0; z-index:5; display:flex; align-items:center; ga
 header h1 { flex:1; font-size:18px; font-weight:500; margin:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 header button { background:none; color:inherit; border-color:transparent; }
 header button.save:not(:disabled) { background:var(--card-background-color); color:var(--primary-color); }
-main { max-width:1100px; margin:0 auto; padding:12px; display:grid; gap:12px; }
+main { max-width:1100px; margin:0 auto; padding:12px; display:grid; gap:12px; grid-template-columns:minmax(0,1fr); }
 .card { background:var(--card-background-color); border-radius:12px; padding:14px;
   border:1px solid var(--divider-color); }
 h2 { font-size:15px; font-weight:500; margin:0 0 10px; }
@@ -98,7 +122,7 @@ input[type=color] { width:44px; height:36px; padding:2px; border:1px solid var(-
 .seg { display:inline-flex; border:1px solid var(--divider-color); border-radius:18px; overflow:hidden; }
 .seg button { border:0; border-radius:0; }
 .day { width:46px; padding:7px 0; }
-.columns { display:grid; grid-template-columns:1fr 1fr; gap:12px; align-items:start; }
+.columns { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px; align-items:start; }
 .chart { position:relative; touch-action:pan-y; user-select:none; -webkit-user-select:none; }
 svg { display:block; width:100%; overflow:visible; }
 svg text { fill:var(--secondary-text-color); font-size:11px; }
@@ -117,6 +141,18 @@ svg text { fill:var(--secondary-text-color); font-size:11px; }
 .room .state { grid-column:2; }
 .light { border-top:1px solid var(--divider-color); padding:10px 0; }
 .lights .light:first-child { border-top:0; }
+.setting { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; padding:8px 0; border-top:1px solid var(--divider-color); }
+.setting > .label { width:120px; }
+.setting.changed > .label { color:var(--primary-color); font-weight:500; }
+.setting.changed > .label::after { content:" •"; }
+.setting label { display:inline-flex; align-items:center; gap:6px; }
+.setting select { min-width:0; }
+.fields { display:flex; flex-wrap:wrap; align-items:center; gap:6px 12px; flex:1; min-width:210px; }
+.moments { display:flex; flex-wrap:wrap; gap:4px 14px; margin-top:8px; }
+.moments b { font-weight:500; color:var(--primary-text-color); font-variant-numeric:tabular-nums; }
+details summary { cursor:pointer; padding:12px 0 8px; color:var(--primary-color); border-top:1px solid var(--divider-color); }
+.handle path { stroke:var(--card-background-color); stroke-width:1.5; fill:var(--primary-text-color); }
+.handle line.tick { stroke-dasharray:2 3; stroke-opacity:.6; }
 .chip { display:inline-flex; align-items:center; gap:6px; border-radius:14px; padding:3px 4px 3px 12px;
   background:var(--secondary-background-color); }
 .chip button { min-height:28px; padding:2px 10px; }
@@ -127,7 +163,8 @@ dialog::backdrop { background:rgba(0,0,0,.5); }
 dialog .row { justify-content:flex-end; margin-top:16px; }
 @media (max-width:760px) {
   main { padding:8px; }
-  .columns { grid-template-columns:1fr; }
+  .columns { grid-template-columns:minmax(0,1fr); }
+  .setting > .label { width:100%; }
   .room { grid-template-columns:1fr; }
   .room .state { grid-column:1; }
   .label { width:86px; }
@@ -243,6 +280,16 @@ class LightTimelines extends HTMLElement {
 
   get _currentKeyframe() {
     return this._currentTimeline?.keyframes.find((k) => k.id === this._keyframe);
+  }
+
+  /** Without a choice, show the settings of the sun curve, if there is one. */
+  _selectCurve() {
+    if (!this._currentKeyframe) this._keyframe = this._currentTimeline?.keyframes.find(isCurve)?.id ?? null;
+  }
+
+  /** Whether the timeline is nothing but the sun curve, all day. */
+  _onlyCurve(timeline) {
+    return timeline.keyframes.length === 1 && isCurve(timeline.keyframes[0]);
   }
 
   /** Remember the drafts before a change; moves of one control are one step. */
@@ -424,6 +471,7 @@ class LightTimelines extends HTMLElement {
       const timeline = this._activeTimeline(p.entry_id);
       if (!timeline || p.entry_id === this._group.entry) continue;
       for (const k of timeline.keyframes) {
+        if (isCurve(k)) continue;
         const equal =
           anchor.type === "clock"
             ? k.anchor.type === "clock" && Math.abs(k.anchor.minute - anchor.minute) < 1
@@ -443,6 +491,10 @@ class LightTimelines extends HTMLElement {
     const matches = this._matches();
     const name = this._profiles.find((p) => p.entry_id === this._group.entry).name;
     const k = this._find(this._group);
+    if (isCurve(k)) {
+      return `<div class="card"><h2>${esc(name)}: ${esc(this._describe(k))}</h2>
+        <button data-act="edit-group">Edit in the room</button></div>`;
+    }
     return `<div class="card">
       <h2>${esc(name)}: ${esc(this._describe(k))}</h2>
       ${
@@ -484,6 +536,7 @@ class LightTimelines extends HTMLElement {
 
   _describe(k) {
     if (k.name) return k.name;
+    if (isCurve(k)) return "Sun curve";
     const a = k.anchor;
     if (a.type === "clock") return clock(a.minute);
     const offset = a.offset
@@ -493,12 +546,13 @@ class LightTimelines extends HTMLElement {
   }
 
   _profileView() {
+    this._selectCurve();
     const draft = this._draft;
     if (!draft) {
       return `<div class="card">
-        <p>These lights follow the sun curve of their Adaptive Lighting settings. A timeline
-        replaces that curve with moments that you choose.</p>
-        <button class="on" data-act="import" data-entry="${esc(this._entry)}">Create a timeline from the current curve</button>
+        <p>These lights follow the sun curve of their Adaptive Lighting settings. A new timeline
+        does exactly the same. You can then change the curve here, or add your own moments.</p>
+        <button class="on" data-act="import" data-entry="${esc(this._entry)}">Create timeline</button>
         <div class="row" data-status="${esc(this._entry)}"></div></div>`;
     }
     const timeline = this._currentTimeline;
@@ -530,7 +584,8 @@ class LightTimelines extends HTMLElement {
               `<button class="day ${timeline.days.includes(i) ? "on" : ""}" data-act="day" data-day="${i}" aria-pressed="${timeline.days.includes(i)}">${day}</button>`,
           ).join("")}
           <span class="grow"></span>
-          <button class="danger" data-act="delete-timeline">${draft.timelines.length > 1 ? "Delete" : "Delete, use the sun curve"}</button>
+          ${this._onlyCurve(timeline) ? "" : '<button data-act="start-over" title="One sun curve with the settings of the profile">Start over with the sun curve</button>'}
+          <button class="danger" data-act="delete-timeline">${draft.timelines.length > 1 ? "Delete" : "Delete timeline"}</button>
         </div>
         <div class="row" data-status="${esc(this._entry)}"></div>
       </div>
@@ -547,6 +602,7 @@ class LightTimelines extends HTMLElement {
           <button data-act="add-keyframe">Add keyframe</button>
         </div>
         <div class="chart row" data-chart="${esc(this._entry)}"></div>
+        <div class="moments muted" data-moments></div>
         <div class="muted" data-notes></div>
       </div>
       ${this._currentKeyframe ? this._keyframeView() : '<div class="card muted">Select a keyframe in the chart, or add one. Double-click an empty spot to add one there.</div>'}`;
@@ -559,6 +615,8 @@ class LightTimelines extends HTMLElement {
     const t = k.transition;
     const fade = t.type === "fade";
     const height = sun && (a.event === "rising" || a.event === "setting");
+    // One curve for the whole day has no moment or transition of its own.
+    if (this._onlyCurve(this._currentTimeline)) return `<div class="card">${this._curveView(k)}</div>`;
     const limit = (key, label) =>
       `<label>${label} <input type="time" data-f="${key}" value="${a[key] === null ? "" : clock(a[key])}"></label>`;
     return `<div class="columns">
@@ -603,7 +661,7 @@ class LightTimelines extends HTMLElement {
           ${
             fade
               ? `<label>in the last <input type="number" data-f="minutes" min="0" max="100" step="1" value="${t.minutes}"> min</label>`
-              : '<span class="muted">gradually from the previous keyframe</span>'
+              : '<span class="muted">gradually from the previous keyframe (at most 30 min after a scene or the sun curve)</span>'
           }
         </div>
         ${
@@ -621,29 +679,127 @@ class LightTimelines extends HTMLElement {
       <div class="card">
         <div class="row"><span class="label">Lights show</span>
           <span class="seg">
-            <button data-act="look" data-kind="light" class="${isScene(k) ? "" : "on"}">Brightness and color</button>
+            <button data-act="look" data-kind="light" class="${isLight(k) ? "on" : ""}">Own values</button>
             <button data-act="look" data-kind="scene" class="${isScene(k) ? "on" : ""}">Scene</button>
+            <button data-act="look" data-kind="sun" class="${isCurve(k) ? "on" : ""}">Sun curve</button>
           </span></div>
-        ${isScene(k) ? this._sceneView(k) : this._lightsView(k)}
+        ${isScene(k) ? this._sceneView(k) : isCurve(k) ? this._curveView(k) : this._lightsView(k)}
       </div></div>`;
   }
 
-  _sceneView(k) {
+  /** A setting of the sun curve: its own value, or that of the profile. */
+  _curveValue(k, key) {
+    return key in k.look.settings ? k.look.settings[key] : this._profile.curve[key];
+  }
+
+  /** Change a setting of the sun curve; the value of the profile isn't kept. */
+  _setCurve(k, key, value) {
+    if (same(value, this._profile.curve[key])) delete k.look.settings[key];
+    else k.look.settings[key] = value;
+  }
+
+  _curveView(k) {
+    const get = (key) => this._curveValue(k, key);
+    const changed = Object.keys(k.look.settings).length;
+    const number = (key, label, unit, { min = 0, max = 100, step = 1 } = {}) =>
+      `<label>${label} <input type="number" data-f="curve:${key}:number" min="${min}" max="${max}" step="${step}" value="${get(key)}"> ${unit}</label>`;
+    const minutes = (key, label, after = "min") =>
+      `<label>${label} <input type="number" data-f="curve:${key}:minutes" min="0" max="720" step="5" value="${Math.round(get(key) / 6) / 10}"> ${after}</label>`;
+    const time = (key, label) =>
+      `<label>${label} <input type="time" data-f="curve:${key}:time" value="${(get(key) || "").slice(0, 5)}"></label>`;
+    const choice = (key, options, label) =>
+      `<select data-f="curve:${key}:choice" aria-label="${label}">${options
+        .map(([value, name]) => `<option value="${esc(value)}" ${String(get(key) ?? "") === value ? "selected" : ""}>${esc(name)}</option>`)
+        .join("")}</select>`;
+    const offset = (key, event) =>
+      `<label>Starts <input type="number" data-f="curve:${key}:offset" min="0" max="720" step="5" value="${Math.abs(Math.round(get(key) / 6) / 10)}"> min</label>
+       <select data-f="curve:${key}:side" aria-label="Before or after ${event}">
+         <option value="-1">before ${event}</option><option value="1" ${get(key) > 0 ? "selected" : ""}>after ${event}</option></select>`;
+    const row = (label, keys, content) =>
+      `<div class="setting ${keys.some((key) => key in k.look.settings) ? "changed" : ""}"><span class="label">${label}</span><div class="fields">${content}</div></div>`;
+    const percent = { min: 1 };
+    const kelvin = { min: 1000, max: 10000, step: 50 };
+    const night = get("transition_until_sleep");
+    const scenes = this._sceneOptions(get("sleep_mode_scene"));
+    const evening = get("evening_brightness") > 0 || get("evening_color_temp") > 0;
+    const ramp = get("brightness_mode") !== "default";
+    const late = get("transition_until_sleep_after_ramp");
+    return `<div class="row"><h2 class="grow" style="margin:0">Sun curve</h2>
+        <button data-act="curve-reset" ${changed ? "" : "disabled"}>Use the profile’s settings</button></div>
+      <p class="muted">${
+        changed
+          ? `Differs from the settings of the profile at the marked places.`
+          : "Does exactly what the settings of the profile say."
+      }</p>
+      ${row("Brightness", ["min_brightness", "max_brightness"], number("min_brightness", "Lowest", "%", percent) + number("max_brightness", "Highest", "%", percent))}
+      ${row("Color", ["min_color_temp", "max_color_temp"], number("min_color_temp", "Warmest", "K", kelvin) + number("max_color_temp", "Coolest", "K", kelvin))}
+      ${row(
+        "Shape",
+        ["brightness_mode", "brightness_mode_time_light", "brightness_mode_time_dark"],
+        choice("brightness_mode", Object.entries(MODES), "Shape of the brightness") +
+          (ramp ? minutes("brightness_mode_time_light", "From", "min before sunset") : "") +
+          (ramp || (night && late)
+            ? minutes("brightness_mode_time_dark", ramp ? "to" : "Dimming takes", ramp ? "min after" : "min after sunset")
+            : ""),
+      )}
+      ${row("Sunset", ["min_sunset_time", "max_sunset_time"], time("min_sunset_time", "Not before") + time("max_sunset_time", "Not after"))}
+      ${row(
+        "Evening",
+        ["evening_brightness", "evening_color_temp", "evening_offset", "evening_duration"],
+        number("evening_brightness", "Brightness", "% (0: off)") +
+          number("evening_color_temp", "Color", "K (0: off)", { min: 0, max: 10000, step: 50 }) +
+          (evening ? offset("evening_offset", "the real sunset") + minutes("evening_duration", "Takes") : ""),
+      )}
+      ${row(
+        "Night",
+        ["transition_until_sleep", "transition_until_sleep_after_ramp", "sleep_mode_scene", "sleep_mode_scene_transition"],
+        choice("transition_until_sleep", [["false", "Stay at the lowest values"], ["true", "Start a scene, or go toward the sleep settings"]], "At night") +
+          (night
+            ? `<select data-f="curve:sleep_mode_scene:choice" aria-label="Scene at night">
+                <option value="">No scene: the sleep settings</option>${scenes}</select>` +
+              choice("transition_until_sleep_after_ramp", [["false", "From sunset"], ["true", "When dimming is finished"]], "Start of the night") +
+              (get("sleep_mode_scene") ? minutes("sleep_mode_scene_transition", "Fades in during") : "")
+            : ""),
+      )}
+      <details ${this._more ? "open" : ""}><summary data-act="more">More: sunrise, fixed times, shape of the color</summary>
+      ${row("Sunrise", ["min_sunrise_time", "max_sunrise_time"], time("min_sunrise_time", "Not before") + time("max_sunrise_time", "Not after"))}
+      ${row("Fixed times", ["sunrise_time", "sunset_time"], time("sunrise_time", "Sunrise") + time("sunset_time", "Sunset"))}
+      ${row(
+        "Move",
+        ["sunrise_offset", "sunset_offset"],
+        ["sunrise", "sunset"]
+          .map((event) => offset(`${event}_offset`, `the real ${event}`).replace("Starts", event === "sunrise" ? "Sunrise" : "Sunset"))
+          .join(""),
+      )}
+      ${row(
+        "Shape of the color",
+        ["color_temp_mode", "color_temp_mode_time_light", "color_temp_mode_time_dark"],
+        choice("color_temp_mode", Object.entries(COLOR_MODES), "Shape of the color") +
+          (get("color_temp_mode") === "default"
+            ? ""
+            : minutes("color_temp_mode_time_light", "From", "min before sunset") + minutes("color_temp_mode_time_dark", "to", "min after")),
+      )}
+      </details>`;
+  }
+
+  _sceneOptions(chosen) {
     const options = Object.values(this._hass.states)
       .filter((s) => /^(scene|script)\./.test(s.entity_id))
       .map((s) => [s.entity_id, s.attributes.friendly_name || s.entity_id])
       .sort((a, b) => a[1].localeCompare(b[1]));
-    const chosen = k.look.entity_id;
-    if (!options.some(([id]) => id === chosen)) options.unshift([chosen, `${chosen} (not found)`]);
+    if (chosen && !options.some(([id]) => id === chosen)) options.unshift([chosen, `${chosen} (not found)`]);
     const list = (domain) =>
       options
         .filter(([id]) => id.startsWith(`${domain}.`))
         .map(([id, name]) => `<option value="${esc(id)}" ${id === chosen ? "selected" : ""}>${esc(name)}</option>`)
         .join("");
+    return `<optgroup label="Scenes">${list("scene")}</optgroup>
+      <optgroup label="Scripts">${list("script")}</optgroup>`;
+  }
+
+  _sceneView(k) {
     return `<div class="row"><span class="label">Scene</span>
-        <select class="grow" data-f="scene" aria-label="Scene or script">
-          <optgroup label="Scenes">${list("scene")}</optgroup>
-          <optgroup label="Scripts">${list("script")}</optgroup></select></div>
+        <select class="grow" data-f="scene" aria-label="Scene or script">${this._sceneOptions(k.look.entity_id)}</select></div>
       <p class="muted">The lights keep this scene until the next keyframe. Lights that are off stay off and get
       the scene when they turn on. Manually controlled lights are left alone.</p>`;
   }
@@ -684,7 +840,11 @@ class LightTimelines extends HTMLElement {
             .map((id) => row(id, this._lightName(id), k.look.lights[id] || k.look, id in k.look.lights))
             .join("")
         : "")
-    }</div>`;
+    }</div>${
+      this._currentTimeline.keyframes.some(isCurve)
+        ? '<p class="muted">The lights keep this until the next keyframe. To go back to the sun curve sooner, add a keyframe and choose Sun curve there.</p>'
+        : ""
+    }`;
   }
 
   _lightName(id) {
@@ -743,7 +903,8 @@ class LightTimelines extends HTMLElement {
     const height = big ? 260 : 34;
     const left = big ? 34 : 6;
     const right = big ? 12 : 6;
-    const top = big ? 22 : 2;
+    const labels = big && width >= 700 && day.moments.length;
+    const top = big ? (labels ? 52 : 22) : 2;
     const bottom = big ? height - 24 : height - 2;
     const x = (minute) => left + (minute / 1440) * (width - left - right);
     const y = (brightness) => bottom - (brightness / 100) * (bottom - top);
@@ -761,7 +922,7 @@ class LightTimelines extends HTMLElement {
           <text x="${x(hour * 60)}" y="${height - 8}" text-anchor="middle">${hour}:00</text>`);
       }
       for (const [event, symbol] of [["sunrise", "☀↑"], ["sunset", "☀↓"]]) {
-        out.push(`<text x="${x(day[event])}" y="${top - 8}" text-anchor="middle">${symbol} ${clock(day[event])}</text>`);
+        out.push(`<text x="${x(day[event])}" y="14" text-anchor="middle">${symbol} ${clock(day[event])}</text>`);
       }
     } else {
       out.push(`<clipPath id="${esc(clip)}"><rect x="${left}" y="${top}" width="${width - left - right}" height="${bottom - top}" rx="8"/></clipPath>`);
@@ -795,13 +956,17 @@ class LightTimelines extends HTMLElement {
     const now = this._nowMinute();
     if (now !== null) out.push(line("now", now));
     if (big && this._playing) out.push(line("play", this._playing.minute));
+    if (big) out.push(this._momentHandles(day, { x, y, top, bottom, width, labels }));
     for (const { id, minute, start } of day.keyframes) {
       const k = timeline.keyframes.find((item) => item.id === id);
-      if (!k) continue;
+      // A curve that goes on all day has no moment to show.
+      if (!k || this._onlyCurve(timeline)) continue;
       const scene = isScene(k);
       const cx = x(minute);
-      const values = big ? this._shown(k) : k.look;
-      const cy = big ? (scene ? top + 12 : y(values.brightness)) : (top + bottom) / 2;
+      const at = samples.find((s) => s.minute >= minute) || samples[samples.length - 1];
+      const hidden = scene || (isCurve(k) && at.scene);
+      const values = isCurve(k) ? { brightness: at.brightness ?? 0, color: {} } : big ? this._shown(k) : k.look;
+      const cy = big ? (hidden ? top + 12 : y(values.brightness)) : (top + bottom) / 2;
       const selected = big ? id === this._keyframe : this._group?.entry === entryId && this._group.keyframe === id;
       const label = `${this._describe(k)}, ${clock(minute)}, ${scene ? this._sceneName(k.look.entity_id) : `${Math.round(values.brightness)}%`}`;
       const sample = samples.find((s) => s.minute >= minute && !s.scene === !scene) || samples[0];
@@ -818,10 +983,48 @@ class LightTimelines extends HTMLElement {
             : `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${css(values.color.rgb || sample.rgb)}" style="stroke:#555"/>`
         }</g>`);
     }
-    const focused = this.shadowRoot.activeElement?.dataset?.kf;
+    const active = this.shadowRoot.activeElement?.dataset;
+    const focused = active?.kf;
+    const focusedMoment = active?.moment;
     element.innerHTML = `<svg viewBox="0 0 ${width} ${height}" height="${height}">${out.join("")}</svg>`;
     if (focused && focused === this._keyframe) {
       element.querySelector(`[data-kf="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+    } else if (focusedMoment) {
+      element.querySelector(`[data-moment="${CSS.escape(focusedMoment)}"]`)?.focus({ preventScroll: true });
+    }
+  }
+
+  /** The moments of the sun curve, which can be dragged to change a setting. */
+  _momentHandles(day, { x, y, top, bottom, width, labels }) {
+    const ends = [0, 0]; // Where the texts in both rows end.
+    return day.moments
+      .map(({ keyframe, kind, minute }) => {
+        const sample = [...day.samples].reverse().find((s) => s.minute <= minute + 1) || day.samples[0];
+        const cx = x(minute);
+        const cy = sample.scene || kind === "scene" ? top + 12 : y(sample.brightness);
+        const text = `${clock(minute)} ${MOMENTS[kind]}`;
+        const half = text.length * 2.9;
+        const middle = clamp(cx, half, width - half);
+        const row = labels ? ends.findIndex((end) => middle - half > end + 6) : -1;
+        if (row >= 0) ends[row] = middle + half;
+        return `<g class="handle" tabindex="0" role="button" aria-label="${esc(text)}" data-curve="${esc(keyframe)}" data-moment="${esc(kind)}">
+          <title>${esc(text)}</title>
+          <line class="tick" x1="${cx}" x2="${cx}" y1="${row >= 0 ? top - 18 + row * 13 + 3 : top}" y2="${bottom}"/>
+          <circle cx="${cx}" cy="${cy}" r="14" fill="transparent" style="stroke:none"/>
+          <path d="M${cx},${cy - 7}l7,7l-7,7l-7,-7z"/>
+          ${row >= 0 ? `<text x="${middle}" y="${top - 18 + row * 13}" text-anchor="middle">${esc(text)}</text>` : ""}</g>`;
+      })
+      .join("");
+  }
+
+  /** Move a moment of the sun curve by changing the setting behind it. */
+  _moveMoment(k, moment, minutes) {
+    const { option, value, step } = moment;
+    if (typeof value === "string") {
+      this._setCurve(k, option, `${clock(clamp(parseClock(value) + minutes, 0, LAST))}:00`);
+    } else {
+      const moved = value + minutes * step;
+      this._setCurve(k, option, option.endsWith("offset") ? moved : Math.max(0, moved));
     }
   }
 
@@ -859,6 +1062,12 @@ class LightTimelines extends HTMLElement {
     const root = this.shadowRoot;
     const notes = root.querySelector("[data-notes]");
     if (!day || !notes) return;
+    const list = root.querySelector("[data-moments]");
+    if (list) {
+      list.innerHTML = day.moments
+        .map(({ kind, minute }) => `<span><b>${clock(minute)}</b> ${esc(MOMENTS[kind])}</span>`)
+        .join("");
+    }
     const current = day.keyframes.find((k) => k.id === this._keyframe);
     const time = root.querySelector("[data-time]");
     if (time && current && this._currentKeyframe.anchor.type === "sun") {
@@ -949,8 +1158,19 @@ class LightTimelines extends HTMLElement {
   }
 
   _setLook(keyframe, kind) {
-    if ((kind === "scene") === isScene(keyframe)) return;
-    if (kind === "scene") {
+    const old = keyframe.look;
+    if (kind === old.type) return;
+    this._oldLooks = { ...(this._oldLooks?.id === keyframe.id ? this._oldLooks : { id: keyframe.id }), [old.type]: old };
+    const kept = this._oldLooks[kind];
+    if (kept) {
+      keyframe.look = kept;
+    } else if (kind === "sun") {
+      // The same curve as elsewhere in this timeline.
+      const other = this._currentTimeline.keyframes.find((k) => k !== keyframe && isCurve(k));
+      keyframe.look = { type: "sun", settings: clone(other?.look.settings ?? {}) };
+    } else if (kind === "light") {
+      keyframe.look = { type: "light", brightness: 50, color: { kelvin: 2700 }, lights: {} };
+    } else {
       const scenes = Object.keys(this._hass.states).filter((id) => id.startsWith("scene.")).sort();
       // Preferably one with these lights, or the members of a light group.
       const lights = this._profile.lights.flatMap((id) => {
@@ -963,13 +1183,10 @@ class LightTimelines extends HTMLElement {
         this._toast("There are no scenes in Home Assistant yet.");
         return;
       }
-      this._oldLook = keyframe.look;
       keyframe.look = { type: "scene", entity_id: first };
-      if (keyframe.transition.type === "blend") {
-        keyframe.transition = { type: "fade", minutes: 5, easing: "linear" };
-      }
-    } else {
-      keyframe.look = this._oldLook || { type: "light", brightness: 50, color: { kelvin: 2700 }, lights: {} };
+    }
+    if (kind === "scene" && keyframe.transition.type === "blend") {
+      keyframe.transition = { type: "fade", minutes: 5, easing: "linear" };
     }
   }
 
@@ -1112,8 +1329,12 @@ class LightTimelines extends HTMLElement {
       this._showAgain = true;
       return;
     }
-    const current = this._evaluated[this._entry]?.keyframes.find((k) => k.id === this._keyframe);
-    const at = minute ?? this._playing?.minute ?? current?.minute ?? this._nowMinute() ?? 720;
+    // The sun curve is best shown as it is now.
+    const current =
+      this._currentKeyframe &&
+      !isCurve(this._currentKeyframe) &&
+      this._evaluated[this._entry]?.keyframes.find((k) => k.id === this._keyframe);
+    const at = minute ?? this._playing?.minute ?? (current || undefined)?.minute ?? this._nowMinute() ?? 720;
     this._showing = true;
     try {
       const { shown } = await this._hass.callWS({
@@ -1175,7 +1396,7 @@ class LightTimelines extends HTMLElement {
     root.addEventListener("pointerdown", (event) => this._pointerDown(event));
     root.addEventListener("dblclick", (event) => {
       const chart = event.target.closest(`[data-chart="${CSS.escape(this._entry || "")}"]`);
-      if (chart && !event.target.closest("[data-kf]")) this._addKeyframe(this._minuteAt(chart, event));
+      if (chart && !event.target.closest("[data-kf], [data-moment]")) this._addKeyframe(this._minuteAt(chart, event));
     });
     root.addEventListener("keydown", (event) => this._keyDown(event));
   }
@@ -1206,6 +1427,19 @@ class LightTimelines extends HTMLElement {
         const date = new Date(`${this._date}T12:00:00Z`);
         date.setUTCDate(date.getUTCDate() + Number(data.days));
         this._setDate(date.toISOString().slice(0, 10));
+      },
+      more: () => (this._more = !this._more),
+      "curve-reset": () => {
+        this._remember();
+        this._currentKeyframe.look.settings = {};
+        this._render();
+      },
+      "start-over": async () => {
+        const draft = await this._hass.callWS({ type: `${API}import`, entry_id: this._entry });
+        this._remember();
+        this._currentTimeline.keyframes = draft.timelines[0].keyframes;
+        this._keyframe = null;
+        this._render();
       },
       timeline: () => {
         this._timeline = data.id;
@@ -1297,14 +1531,14 @@ class LightTimelines extends HTMLElement {
       shift: () => this._changeTogether((k) => this._move(k, by)),
       dim: () =>
         this._changeTogether((k) => {
-          if (isScene(k)) return;
+          if (!isLight(k)) return;
           for (const values of [k.look, ...Object.values(k.look.lights)]) {
             values.brightness = clamp(values.brightness + by, 1, 100);
           }
         }),
       warm: () =>
         this._changeTogether((k) => {
-          if (isScene(k)) return;
+          if (!isLight(k)) return;
           for (const { color } of [k.look, ...Object.values(k.look.lights)]) {
             if (color.kelvin) color.kelvin = clamp(Math.round(1e6 / (1e6 / color.kelvin + by)), 1000, 10000);
           }
@@ -1378,6 +1612,24 @@ class LightTimelines extends HTMLElement {
       this._render();
       return;
     }
+    if (field.startsWith("curve:")) {
+      const [, key, type] = field.split(":");
+      const k = this._currentKeyframe;
+      const part = (name) => this.shadowRoot.querySelector(`[data-f="curve:${key}:${name}"]`);
+      const within = (el) => clamp(Number(el.value) || 0, Number(el.min), Number(el.max));
+      const value = {
+        number: () => Math.round(within(target)),
+        minutes: () => Math.round(within(target) * 60),
+        offset: () => Math.round(within(part("offset")) * 60) * Number(part("side").value) || 0,
+        side: () => Math.round(within(part("offset")) * 60) * Number(part("side").value) || 0,
+        time: () => (target.value ? `${target.value.slice(0, 5)}:00` : null),
+        choice: () => ({ true: true, false: false, "": null })[target.value] ?? (target.value || null),
+      }[type]();
+      this._remember();
+      this._setCurve(k, key, value);
+      this._render();
+      return;
+    }
     const [kind, light] = field.split(/:(.*)/);
     const number = clamp(Number(target.value) || 0, Number(target.min || -1e9), Number(target.max || 1e9));
     const change = (k) => {
@@ -1415,9 +1667,10 @@ class LightTimelines extends HTMLElement {
   }
 
   _pointerDown(event) {
-    const handle = event.target.closest?.("[data-kf]");
+    const handle = event.target.closest?.("[data-kf], [data-moment]");
     if (!handle || event.button) return;
-    const { entry, kf } = handle.dataset;
+    const entry = handle.dataset.entry ?? this._entry;
+    const kf = handle.dataset.kf ?? handle.dataset.curve;
     if (!this._entry) {
       this._group = { entry, timeline: this._activeTimeline(entry).id, keyframe: kf };
       this._together.clear();
@@ -1432,10 +1685,13 @@ class LightTimelines extends HTMLElement {
     const touch = event.pointerType === "touch";
     // Touch events keep going to the pressed element, also when it is redrawn.
     const pressed = event.target;
+    const moment =
+      handle.dataset.moment &&
+      this._evaluated[entry].moments.find((m) => m.keyframe === kf && m.kind === handle.dataset.moment);
     const begin = {
       x: event.clientX,
       y: event.clientY,
-      minute: this._evaluated[entry].keyframes.find((k) => k.id === kf).minute,
+      minute: (moment || this._evaluated[entry].keyframes.find((k) => k.id === kf)).minute,
       before: clone(this._currentKeyframe),
       active: !touch,
     };
@@ -1466,11 +1722,17 @@ class LightTimelines extends HTMLElement {
         0,
         LAST,
       );
+      if (moment) {
+        k.look = clone(begin.before.look);
+        this._moveMoment(k, moment, Math.round(minute - begin.minute));
+        this._evaluate(entry);
+        return;
+      }
       // A small sideways or vertical movement is not meant to change the other.
       k.anchor = clone(begin.before.anchor);
       if (Math.abs(dx) > 4) this._move(k, minute - begin.minute);
       if (k.anchor.type === "clock") k.anchor.minute = Math.round(k.anchor.minute);
-      if (!isScene(k) && Math.abs(dy) > 6) {
+      if (isLight(k) && Math.abs(dy) > 6) {
         this._shown(k).brightness = clamp(
           Math.round(this._shown(begin.before).brightness - (dy / (bottom - top)) * 100),
           1,
@@ -1509,6 +1771,17 @@ class LightTimelines extends HTMLElement {
       button.click();
       return;
     }
+    const point = target.closest?.("[data-moment]");
+    if (point && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+      event.preventDefault();
+      const { curve, moment: kind } = point.dataset;
+      const moment = this._evaluated[this._entry].moments.find((m) => m.keyframe === curve && m.kind === kind);
+      this._keyframe = curve;
+      this._remember(`moment:${kind}`);
+      this._moveMoment(this._currentKeyframe, moment, event.key === "ArrowLeft" ? -5 : 5);
+      this._render();
+      return;
+    }
     const handle = target.closest?.("[data-kf]");
     if (!handle) return;
     const { entry, kf } = handle.dataset;
@@ -1528,7 +1801,7 @@ class LightTimelines extends HTMLElement {
     }
     this._edit((k) => {
       this._move(k, step[0]);
-      if (!isScene(k)) this._shown(k).brightness = clamp(this._shown(k).brightness + step[1], 1, 100);
+      if (isLight(k)) this._shown(k).brightness = clamp(this._shown(k).brightness + step[1], 1, 100);
     }, `keys:${kf}`);
   }
 

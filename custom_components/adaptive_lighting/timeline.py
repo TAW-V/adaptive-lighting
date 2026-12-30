@@ -2,8 +2,9 @@
 
 A timeline is an ordered list of keyframes. Each keyframe is anchored to the
 clock or to the sun and says how the lights look from then on: a brightness and
-color (optionally different per light), or a Home Assistant scene/script. The
-keyframe also says how the lights get there: gradually from the previous
+color (optionally different per light), a Home Assistant scene/script, or the
+sun curve: Adaptive Lighting's own calculation, which goes on until the next
+keyframe. The keyframe also says how the lights get there: gradually from the previous
 keyframe ("blend"), or in the last minutes before it ("fade").
 
 This module only calculates. It has no knowledge of entities or service calls;
@@ -15,28 +16,33 @@ from __future__ import annotations
 import datetime
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import cached_property
 from itertools import pairwise
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import astral.sun
 from homeassistant.util.color import color_temperature_to_rgb
 
+from .color_and_brightness import scaled_tanh
+
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable
 
     from astral import Observer
+
+    from .color_and_brightness import SunLightSettings
 
 SELECT_AUTOMATIC = "Automatic"
 SELECT_SUN = "Sun curve"
 
 SUN_EVENTS = ("dawn", "sunrise", "noon", "sunset", "dusk", "rising", "setting")
-EASINGS = ("linear", "ease_in", "ease_out", "ease_in_out")
+EASINGS = ("linear", "ease_in", "ease_out", "ease_in_out", "tanh")
 
 DAY_MINUTES = 24 * 60
 LAST_MINUTE = DAY_MINUTES - 1
-# A scene can't be blended out of gradually from the moment it starts: it would
-# never be shown. A blend out of a scene therefore takes at most this long.
-MAX_BLEND_FROM_SCENE = 30
+# A scene or the sun curve can't be blended out of gradually from the moment it
+# starts: it would never be shown. Such a blend takes at most this long.
+MAX_BLEND_OUT = 30
 _YEAR_SAMPLE_DAYS = 5
 # Used where the sun event doesn't occur on any day of the year.
 _FALLBACK_MINUTES = {
@@ -61,7 +67,16 @@ class LightValue:
     rgb: RGB
 
 
+class Curve(NamedTuple):
+    """The sun curve with the settings of a keyframe."""
+
+    settings: SunLightSettings
+    scene: str | None  # Owns the lights in the `transition_until_sleep` phase.
+    scene_transition: float
+
+
 type SceneValues = Callable[[str, str | None], LightValue | None]
+type Curves = Callable[[dict[str, Any]], Curve]
 
 
 def kelvin_to_rgb(kelvin: float) -> RGB:
@@ -87,6 +102,11 @@ def ease(fraction: float, easing: str) -> float:
         return 1 - (1 - x) ** 2
     if easing == "ease_in_out":
         return x * x * (3 - 2 * x)
+    if easing == "tanh":
+        # The shape of `brightness_mode: tanh`, which goes from 5 % to 95 % of its
+        # range in the ramp, stretched to start at 0 and end at 1.
+        y = scaled_tanh(x, x1=0, x2=1, y1=0.05, y2=0.95, y_min=0, y_max=1)
+        return round(max(0.0, min(1.0, (y - 0.05) / 0.9)), 9)
     return x
 
 
@@ -211,21 +231,77 @@ class Occurrence:
         look = self.keyframe["look"]
         return look["entity_id"] if look["type"] == "scene" else None
 
+    @property
+    def curve(self) -> dict[str, Any] | None:
+        """The settings of the sun curve, if this keyframe follows it."""
+        look = self.keyframe["look"]
+        return look["settings"] if look["type"] == "sun" else None
+
+    @property
+    def lights(self) -> dict[str, Any]:
+        """The lights with their own setting."""
+        return self.keyframe["look"].get("lights", {})
+
     def value(self, light: str | None) -> LightValue:
         """What the light (None: any light without its own setting) shows."""
-        look = self.keyframe["look"]
-        return light_value(look["lights"].get(light) or look)
+        return light_value(self.lights.get(light) or self.keyframe["look"])
+
+    def continues(self, previous: Occurrence) -> bool:
+        """Whether this keyframe goes on with the same sun curve."""
+        return self.curve is not None and self.curve == previous.curve
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class Position:
     """Where a timeline is at a certain moment."""
 
     previous: Occurrence
     next: Occurrence
     start: datetime.datetime  # When the change toward `next` starts.
-    progress: float  # Eased progress of that change, 0-1.
+    fraction: float  # Eased progress of that change, 0-1; -1 before it.
+    moment: datetime.datetime
     scene_values: SceneValues | None = None
+    curves: Curves | None = None
+
+    def _on_curve(self, occurrence: Occurrence) -> tuple[str | None, LightValue] | None:
+        """The scene that owns the lights and the values of a sun curve now."""
+        if occurrence.curve is None:
+            return None
+        assert self.curves is not None
+        curve = self.curves(occurrence.curve)
+        values = curve.settings.brightness_and_color(self.moment, is_sleep=False)
+        return (
+            curve.scene if values["in_sleep_transition"] else None,
+            LightValue(
+                values["brightness_pct"],
+                None if values["force_rgb_color"] else values["color_temp_kelvin"],
+                values["rgb_color"],
+            ),
+        )
+
+    @cached_property
+    def _previous_curve(self) -> tuple[str | None, LightValue] | None:
+        return self._on_curve(self.previous)
+
+    @cached_property
+    def _next_curve(self) -> tuple[str | None, LightValue] | None:
+        return self._on_curve(self.next)
+
+    @cached_property
+    def changing(self) -> bool:
+        """Whether the lights are changing toward the next keyframe.
+
+        They can't change gradually toward a sun curve while its scene owns the
+        lights: that scene starts, with its own transition, at the keyframe.
+        """
+        if self.fraction < 0:
+            return False
+        return self._next_curve is None or self._next_curve[0] is None
+
+    @property
+    def progress(self) -> float:
+        """Progress of the change toward the next keyframe; -1 before it."""
+        return self.fraction if self.changing else -1.0
 
     @property
     def current(self) -> Occurrence:
@@ -233,39 +309,44 @@ class Position:
         return self.next if self.changing and self.next.scene else self.previous
 
     @property
-    def changing(self) -> bool:
-        """Whether the change toward the next keyframe has started."""
-        return self.progress >= 0
+    def curve(self) -> dict[str, Any] | None:
+        """The settings of the sun curve, while the lights just follow it."""
+        return None if self.changing else self.previous.curve
 
     @property
     def scene(self) -> str | None:
         """The scene or script that owns the lights now."""
         if self.changing:
             return self.next.scene
+        if self._previous_curve is not None:
+            return self._previous_curve[0]
         return self.previous.scene
 
     @property
     def differs_per_light(self) -> bool:
         """Whether lights can get different values."""
+        if self.curve is not None:
+            return False
         return any(
-            occurrence.scene is not None or occurrence.keyframe["look"]["lights"]
+            occurrence.scene is not None
+            or occurrence.lights
+            or (occurrence.curve is not None and self._on_curve(occurrence)[0])
             for occurrence in (self.previous, self.next)
         )
 
     def value(self, light: str | None = None) -> LightValue:
         """What the light shows; not to be used while a scene owns the lights."""
-        if self.previous.scene is None:
-            start = self.previous.value(light)
+        if self._previous_curve is not None:
+            scene, start = self._previous_curve
         else:
-            start = (
-                self.scene_values(self.previous.scene, light)
-                if self.scene_values is not None
-                else None
-            )
+            scene = self.previous.scene
+            start = None if scene else self.previous.value(light)
+        if scene is not None and self.scene_values is not None:
+            start = self.scene_values(scene, light) or start
         if not self.changing:
             assert start is not None
             return start
-        end = self.next.value(light)
+        end = self._next_curve[1] if self._next_curve else self.next.value(light)
         return end if start is None else mix(start, end, self.progress)
 
 
@@ -277,12 +358,14 @@ class TimelineEngine:
         profile: dict[str, Any],
         sun: SunTimes,
         scene_values: SceneValues | None = None,
+        curves: Curves | None = None,
     ) -> None:
         """Initialize with a validated profile."""
         self.sun = sun
         self.timelines: list[dict[str, Any]] = profile["timelines"]
         self.selection: str = profile["selection"]
         self._scene_values = scene_values
+        self._curves = curves
         self._forced: dict[datetime.date, str] = {}
         self._days: dict[datetime.date, list[Occurrence]] = {}
 
@@ -394,11 +477,13 @@ class TimelineEngine:
     @staticmethod
     def _start(previous: Occurrence, following: Occurrence) -> datetime.datetime:
         """When the lights start changing toward `following`."""
+        if following.continues(previous):
+            return following.at
         transition = following.keyframe["transition"]
         if transition["type"] == "blend" and following.scene is None:
-            if previous.scene is None:
+            if previous.scene is None and previous.curve is None:
                 return previous.at
-            minutes = MAX_BLEND_FROM_SCENE
+            minutes = MAX_BLEND_OUT
         else:
             minutes = transition["minutes"]
         return max(previous.at, following.at - timedelta(minutes=minutes))
@@ -422,7 +507,15 @@ class TimelineEngine:
             length = (following.at - start).total_seconds()
             fraction = (now - start).total_seconds() / length if length else 1.0
             progress = ease(fraction, following.keyframe["transition"]["easing"])
-        return Position(previous, following, start, progress, self._scene_values)
+        return Position(
+            previous,
+            following,
+            start,
+            progress,
+            now,
+            self._scene_values,
+            self._curves,
+        )
 
     def started_between(
         self,
@@ -437,146 +530,18 @@ class TimelineEngine:
             if begin < self._start(previous, following) <= end
         ]
 
-    def next_boundary(self, now: datetime.datetime) -> datetime.datetime:
-        """Return when something starts or finishes changing."""
-        position = self.position(now)
-        return position.start if now < position.start else position.next.at
+    def next_boundary(self, now: datetime.datetime) -> datetime.datetime | None:
+        """Return when something starts or finishes changing.
 
-
-def _simplify(
-    points: list[tuple[float, float, float]],
-    tolerance: float,
-) -> list[int]:
-    """Return the indices of the points needed to follow a curve (Douglas-Peucker).
-
-    A point is (minute, brightness, color); the deviation is measured at the
-    same minute.
-    """
-    keep = {0, len(points) - 1}
-    stack = [(0, len(points) - 1)]
-    while stack:
-        first, last = stack.pop()
-        t0, *v0 = points[first]
-        t1, *v1 = points[last]
-        worst, index = tolerance, None
-        for i in range(first + 1, last):
-            x = (points[i][0] - t0) / (t1 - t0)
-            deviation = max(
-                abs(value - (a + (b - a) * x))
-                for value, a, b in zip(points[i][1:], v0, v1, strict=True)
-            )
-            if deviation > worst:
-                worst, index = deviation, i
-        if index is not None:
-            keep.add(index)
-            stack += [(first, index), (index, last)]
-    return sorted(keep)
-
-
-def _same(a: tuple[int, float, int, bool], b: tuple[int, float, int, bool]) -> bool:
-    """Whether two samples of a curve look the same."""
-    return abs(a[1] - b[1]) < 1 and abs(1e6 / a[2] - 1e6 / b[2]) < 2
-
-
-def keyframes_from_curve(
-    samples: Iterable[tuple[int, float, int, bool]],
-    make_anchor: Callable[[int], dict[str, Any]],
-    scene: str | None,
-    scene_minutes: float,
-) -> list[dict[str, Any]]:
-    """Describe a day of sun-based settings with a few keyframes.
-
-    `samples` are (minute, brightness, kelvin, scene owns the lights), one per
-    few minutes. Used to start a timeline from what a profile does now.
-    """
-    samples = list(samples)
-    keyframes: list[dict[str, Any]] = []
-
-    def add(minute: int, look: dict[str, Any], transition: dict[str, Any]) -> None:
-        keyframes.append(
-            {
-                "id": f"kf{len(keyframes) + 1}",
-                "name": "",
-                "anchor": make_anchor(minute),
-                "transition": transition,
-                "auto_on": False,
-                "look": look,
-            },
-        )
-
-    def flush(run: list[tuple[int, float, int, bool]], *, after_scene: bool) -> None:
-        # 2 % brightness counts as much as 4 mired.
-        points = [(minute, b, 1e6 / kelvin / 2) for minute, b, kelvin, _ in run]
-        tolerance = 3.0
-        indices = _simplify(points, tolerance)
-        while len(indices) > 14:
-            tolerance *= 1.5
-            indices = _simplify(points, tolerance)
-        if len(indices) == 2 and _same(run[indices[0]], run[indices[1]]):
-            indices = indices[:1]
-        for i in indices:
-            minute, brightness, kelvin, _ = run[i]
-            add(
-                minute,
-                {
-                    "type": "light",
-                    "brightness": max(1.0, round(brightness, 1)),
-                    "color": {"kelvin": kelvin},
-                    "lights": {},
-                },
-                {
-                    # The sun-based settings take over from a scene at once.
-                    "type": "fade" if after_scene and i == 0 else "blend",
-                    "minutes": 0,
-                    "easing": "linear",
-                },
-            )
-
-    run: list[tuple[int, float, int, bool]] = []
-    in_scene = after_scene = False
-    for sample in samples:
-        owned = sample[3] and scene is not None
-        if owned:
-            if run:
-                flush(run, after_scene=after_scene)
-                run = []
-            if not in_scene and sample[0] > 0:
-                add(
-                    min(LAST_MINUTE, round(sample[0] + scene_minutes)),
-                    {"type": "scene", "entity_id": scene},
-                    {"type": "fade", "minutes": scene_minutes, "easing": "linear"},
-                )
-        else:
-            if not run:
-                after_scene = in_scene
-            run.append(sample)
-        in_scene = owned
-    if run:
-        flush(run, after_scene=after_scene)
-    looks = [keyframe["look"] for keyframe in keyframes]
-    if (
-        len(looks) > 4
-        and run
-        and not samples[0][3]
-        and all(look["type"] == "light" for look in (*looks[:2], *looks[-2:]))
-        and looks[0] == looks[1] == looks[-1] == looks[-2]
-    ):
-        # The night continues past midnight, no need for keyframes there.
-        keyframes = keyframes[1:-1]
-    if (
-        len(keyframes) > 1
-        and run
-        and not samples[0][3]
-        and _same(samples[0], samples[-1])
-        and samples[-1][0] == LAST_MINUTE
-        and keyframes[-1]["look"] == looks[-1]
-    ):
-        # The first keyframe of the next day is the same.
-        keyframes = keyframes[:-1]
-    if not keyframes and scene is not None:
-        add(
-            0,
-            {"type": "scene", "entity_id": scene},
-            {"type": "fade", "minutes": 0, "easing": "linear"},
-        )
-    return keyframes
+        A keyframe that goes on with the same sun curve changes nothing. Returns
+        None if nothing changes until the end of tomorrow's timeline.
+        """
+        occurrences = self._around(now.astimezone(self.sun.tz).date())
+        for previous, following in pairwise(occurrences):
+            if following.at <= now or (
+                following.continues(previous) and not following.keyframe["auto_on"]
+            ):
+                continue
+            start = self._start(previous, following)
+            return start if now < start else following.at
+        return None
