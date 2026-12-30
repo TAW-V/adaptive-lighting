@@ -6,11 +6,11 @@ import asyncio
 import datetime
 import hashlib
 import logging
-from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import astral.sun
 import homeassistant.util.dt as dt_util
 import voluptuous as vol
 from homeassistant.components import websocket_api
@@ -28,14 +28,15 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.state import async_reproduce_state
 
-from .const import DOMAIN
-from .switch import AdaptiveSwitch, _loaded_switches
-from .timeline import (
-    LAST_MINUTE,
-    SELECT_AUTOMATIC,
-    TimelineEngine,
-    keyframes_from_curve,
+from .const import (
+    CONF_BRIGHTNESS_MODE_TIME_DARK,
+    CONF_BRIGHTNESS_MODE_TIME_LIGHT,
+    CONF_EVENING_DURATION,
+    CONF_EVENING_OFFSET,
+    DOMAIN,
 )
+from .switch import AdaptiveSwitch, _loaded_switches
+from .timeline import LAST_MINUTE, SELECT_AUTOMATIC, Curve, TimelineEngine
 from .timeline_store import PROFILE_SCHEMA, async_get_timeline_store
 
 if TYPE_CHECKING:
@@ -100,6 +101,39 @@ def _find_switch(hass: HomeAssistant, entry_id: str) -> AdaptiveSwitch:
     raise vol.Invalid(msg)
 
 
+def _check_curves(
+    switch: AdaptiveSwitch,
+    profile: dict[str, Any],
+    dates: list[datetime.date],
+) -> None:
+    """Reject settings of a sun curve that can't be calculated on these dates."""
+    looks = [
+        keyframe["look"]["settings"]
+        for timeline in profile["timelines"]
+        for keyframe in timeline["keyframes"]
+        if keyframe["look"]["type"] == "sun" and keyframe["look"]["settings"]
+    ]
+    for options in looks:
+        settings = switch._curve(options).settings
+        if (
+            settings.min_brightness > settings.max_brightness
+            or settings.min_color_temp > settings.max_color_temp
+        ):
+            msg = "the lowest value of the sun curve is above the highest"
+            raise vol.Invalid(msg)
+        for date in dates:
+            noon = datetime.datetime.combine(
+                date,
+                datetime.time(12),
+                tzinfo=settings.timezone,
+            )
+            try:
+                settings.sun.sun_events(noon)
+            except ValueError as err:
+                msg = "with these times, sunrise and sunset are not in order"
+                raise vol.Invalid(msg) from err
+
+
 def _draft_engine(
     hass: HomeAssistant,
     msg: dict[str, Any],
@@ -119,6 +153,11 @@ def _draft_engine(
     if date is None:
         error = "invalid date"
         raise vol.Invalid(error)
+    _check_curves(
+        switch,
+        profile,
+        [date + timedelta(days=days) for days in range(-2, 3)],
+    )
     engine.show_on(date, timeline["id"])
     return switch, engine, timeline, date
 
@@ -154,6 +193,7 @@ async def ws_list(
             ),
             "lights": switch._resolve_lights(),
             "profile": store.get(switch._config_entry.entry_id),
+            "curve": switch.curve_options(),
         }
         for switch in _loaded_switches(hass)
     ]
@@ -185,8 +225,16 @@ async def ws_save(
     """Save the timelines of a profile."""
     store = await async_get_timeline_store(hass)
     try:
-        _find_switch(hass, msg["entry_id"])
-        await store.async_set(msg["entry_id"], msg["profile"])
+        switch = _find_switch(hass, msg["entry_id"])
+        profile = msg["profile"] and PROFILE_SCHEMA(msg["profile"])
+        if profile:
+            start = dt_util.now().date()
+            _check_curves(
+                switch,
+                profile,
+                [start + timedelta(days=days) for days in range(0, 367, 3)],
+            )
+        await store.async_set(msg["entry_id"], profile)
     except vol.Invalid as err:
         connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(err))
         return
@@ -243,6 +291,87 @@ def _sample(
     }
 
 
+def _curve_moments(curve: Curve, date: datetime.date) -> list[dict[str, Any]]:
+    """Describe the moments of the sun curve on a date.
+
+    `option` is the setting that decides when the moment is: moving the moment by
+    a minute changes that setting by `step` seconds.
+    """
+    settings, tz = curve.settings, curve.settings.timezone
+    sun = {}
+    moments: list[dict[str, Any]] = []
+
+    def add(
+        kind: str,
+        at: datetime.datetime,
+        option: str,
+        value: Any,
+        step: int = 60,
+    ) -> None:
+        local = at.astimezone(tz)
+        if local.date() != date:
+            return
+        if isinstance(value, timedelta):
+            value = value.total_seconds()
+        elif isinstance(value, datetime.time):
+            value = str(value)
+        minute = local.hour * 60 + local.minute + local.second / 60
+        moments.append(
+            {
+                "kind": kind,
+                "minute": round(minute, 1),
+                "option": option,
+                "value": value,
+                "step": step,
+            },
+        )
+
+    for event in ("sunrise", "sunset"):
+        at = sun[event] = getattr(settings.sun, event)(date)
+        for option in (f"{event}_time", f"min_{event}_time", f"max_{event}_time"):
+            time = getattr(settings, option)
+            if time is not None and at == settings.sun._replace_time(date, time):
+                add(event, at, option, time)
+                break
+        else:
+            option = f"{event}_offset"
+            add(event, at, option, getattr(settings, option))
+    dark = settings.brightness_mode_time_dark
+    light = settings.brightness_mode_time_light
+    has_scene = settings.adapt_until_sleep and curve.scene is not None
+    scene_at_sunset = has_scene and not settings.transition_until_sleep_after_ramp
+    if settings.brightness_mode != "default":
+        option = CONF_BRIGHTNESS_MODE_TIME_LIGHT
+        add("bright", sun["sunrise"] + light, option, light)
+        add("dimming", sun["sunset"] - light, option, light, -60)
+        if not has_scene:
+            add(
+                "dimmed",
+                sun["sunset"] + dark,
+                CONF_BRIGHTNESS_MODE_TIME_DARK,
+                dark,
+            )
+    if has_scene and not scene_at_sunset:
+        add("scene", sun["sunset"] + dark, CONF_BRIGHTNESS_MODE_TIME_DARK, dark)
+    elif has_scene:
+        next(m for m in moments if m["kind"] == "sunset")["kind"] = "scene"
+    if (
+        settings._evening_brightness is not None
+        or settings._evening_color_temp is not None
+    ):
+        try:
+            real = astral.sun.sunset(settings.astral_observer, date, tzinfo=tz)
+        except ValueError:  # No sunset on this day.
+            pass
+        else:
+            start = max(real + settings.evening_offset, sun["sunrise"])
+            duration = settings.evening_duration
+            add("evening", start, CONF_EVENING_OFFSET, settings.evening_offset)
+            if duration > timedelta(0):
+                add("evening_full", start + duration, CONF_EVENING_DURATION, duration)
+    return sorted(moments, key=lambda moment: moment["minute"])
+
+
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "adaptive_lighting/timeline/evaluate",
@@ -284,6 +413,28 @@ def ws_evaluate(
         )
         minutes |= {m for m in (int(minute), int(minute) + 1, int(start)) if m >= 0}
         previous = occurrence
+    moments = []
+    for keyframe in timeline["keyframes"]:
+        if keyframe["look"]["type"] != "sun":
+            continue
+        for moment in _curve_moments(switch._curve(keyframe["look"]["settings"]), date):
+            # Only while the lights follow this curve.
+            position = engine.position(engine.moment(date, moment["minute"] + 0.1))
+            if (
+                position.curve == keyframe["look"]["settings"]
+                and position.previous.keyframe["id"] == keyframe["id"]
+            ):
+                moments.append({"keyframe": keyframe["id"], **moment})
+                minutes |= {int(moment["minute"]), int(moment["minute"]) + 1}
+    # The brightness changes quickly between these.
+    times = {moment["kind"]: int(moment["minute"]) for moment in moments}
+    for first, last in (
+        ("sunrise", "bright"),
+        ("dimming", "scene"),
+        ("dimming", "dimmed"),
+    ):
+        if first in times and last in times:
+            minutes |= {*range(times[first], times[last], 3), times[last] - 1}
     samples = [
         {
             "minute": minute,
@@ -294,12 +445,13 @@ def ws_evaluate(
             ),
         }
         for minute in sorted(minutes)
-        if minute <= LAST_MINUTE
+        if 0 <= minute <= LAST_MINUTE
     ]
     connection.send_result(
         msg["id"],
         {
             "keyframes": keyframes,
+            "moments": moments,
             "samples": samples,
             "overlaps": _overlaps(engine, timeline, date.year),
             "sunrise": round(engine.sun.minute("sunrise", 0, date)),
@@ -345,79 +497,6 @@ def ws_year(
     )
 
 
-def _minute(time: datetime.time) -> float:
-    return time.hour * 60 + time.minute + time.second / 60
-
-
-def timeline_from_sun(switch: AdaptiveSwitch, date: datetime.date) -> dict[str, Any]:
-    """Create a timeline that looks like the sun-based settings of a profile."""
-    settings = replace(switch._sun_light_settings, intensity=100.0)
-    tz = settings.timezone
-    events = {}
-    for event in ("sunrise", "sunset"):
-        if getattr(settings, f"{event}_time") is None:
-            try:
-                moment = getattr(settings.sun, event)(date)
-            except ValueError:
-                continue
-            events[event] = _minute(moment.astimezone(tz).time())
-
-    def anchor(minute: int) -> dict[str, Any]:
-        event = min(events, key=lambda e: abs(events[e] - minute), default=None)
-        # Fixed times, and the middle of the day and night, don't follow the sun.
-        if event is None or abs(events[event] - minute) > 5 * 60 or minute == 0:
-            return {"type": "clock", "minute": minute}
-        shift = minute - events[event]
-
-        def limit(which: str) -> int | None:
-            time = getattr(settings, f"{which}_{event}_time")
-            if time is None:
-                return None
-            return max(0, min(LAST_MINUTE, round(_minute(time) + shift)))
-
-        offset = getattr(settings, f"{event}_offset").total_seconds() / 60
-        return {
-            "type": "sun",
-            "event": event,
-            "elevation": 0,
-            "offset": max(-720, min(720, round(shift + offset))),
-            "follow": 100,
-            "earliest": limit("min"),
-            "latest": limit("max"),
-        }
-
-    samples = []
-    for minute in (*range(0, LAST_MINUTE, 5), LAST_MINUTE):
-        moment = datetime.datetime.combine(
-            date,
-            datetime.time(minute // 60, minute % 60),
-            tzinfo=tz,
-        )
-        values = settings.brightness_and_color(
-            moment.astimezone(datetime.UTC),
-            is_sleep=False,
-        )
-        samples.append(
-            (
-                minute,
-                values["brightness_pct"],
-                values["color_temp_kelvin"],
-                values["in_sleep_transition"],
-            ),
-        )
-    return {
-        "id": "daily",
-        "name": "Every day",
-        "days": list(range(7)),
-        "keyframes": keyframes_from_curve(
-            samples,
-            anchor,
-            switch._configured_sleep_mode_scene,
-            min(100, (switch._sleep_mode_scene_transition or 0) / 60),
-        ),
-    }
-
-
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "adaptive_lighting/timeline/import",
@@ -431,19 +510,39 @@ def ws_import(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Return a draft that follows what the profile does now."""
+    """Return a draft that does exactly what the profile does now.
+
+    One keyframe follows the sun curve all day. It has no settings of its own, so
+    it uses those of the profile.
+    """
     try:
-        switch = _find_switch(hass, msg["entry_id"])
-        profile = PROFILE_SCHEMA(
-            {
-                "selection": SELECT_AUTOMATIC,
-                "timelines": [timeline_from_sun(switch, dt_util.now().date())],
-            },
-        )
+        _find_switch(hass, msg["entry_id"])
     except vol.Invalid as err:
         connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(err))
         return
-    connection.send_result(msg["id"], profile)
+    connection.send_result(
+        msg["id"],
+        PROFILE_SCHEMA(
+            {
+                "selection": SELECT_AUTOMATIC,
+                "timelines": [
+                    {
+                        "id": "daily",
+                        "name": "Every day",
+                        "days": list(range(7)),
+                        "keyframes": [
+                            {
+                                "id": "curve",
+                                "anchor": {"type": "clock", "minute": 0},
+                                "transition": {"type": "fade"},
+                                "look": {"type": "sun"},
+                            },
+                        ],
+                    },
+                ],
+            },
+        ),
+    )
 
 
 class TimelinePreview:

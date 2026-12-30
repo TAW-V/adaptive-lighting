@@ -7,21 +7,17 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from homeassistant.components.adaptive_lighting.const import (
     ATTR_ADAPTIVE_LIGHTING_MANAGER,
-    CONF_ADAPT_UNTIL_SLEEP,
     CONF_AUTORESET_CONTROL,
     CONF_INTERCEPT,
     CONF_LIGHTS,
     CONF_MANUAL_CONTROL,
     CONF_MULTI_LIGHT_INTERCEPT,
     CONF_SLEEP_BRIGHTNESS,
-    CONF_SLEEP_MODE_SCENE,
-    CONF_SLEEP_MODE_SCENE_TRANSITION,
     DOMAIN,
     SERVICE_SET_MANUAL_CONTROL,
 )
 from homeassistant.components.adaptive_lighting.timeline_api import (
     async_register_panel,
-    timeline_from_sun,
 )
 from homeassistant.components.adaptive_lighting.timeline_store import (
     PROFILE_SCHEMA,
@@ -520,35 +516,6 @@ async def test_evaluate_and_year(hass, freezer, client):
     assert {minute for _, minute in result} == {720}
     result = await ws(client, "evaluate", **{**draft, "timeline_id": "other"})
     assert not result["success"]
-
-
-async def test_import_looks_like_the_sun_curve(hass, freezer):
-    """The imported timeline follows the profile's settings, and its scene."""
-    freezer.move_to(local(9))
-    await _setup_bedtime_scene(hass)
-    switch, _ = await setup_lights_and_switch(
-        hass,
-        {
-            CONF_SLEEP_MODE_SCENE: "scene.bedtime",
-            CONF_ADAPT_UNTIL_SLEEP: True,
-            CONF_SLEEP_MODE_SCENE_TRANSITION: 360,
-        },
-    )
-    draft = PROFILE_SCHEMA({"timelines": [timeline_from_sun(switch, DATE)]})
-    engine = switch.create_timeline_engine(draft)
-    settings = switch._sun_light_settings
-    for minute in range(3, 1440, 17):
-        moment = engine.moment(DATE, minute)
-        expected = settings.brightness_and_color(moment, is_sleep=False)
-        position = engine.position(moment)
-        assert (position.scene is not None) == expected["in_sleep_transition"], minute
-        if position.scene is None:
-            value = position.value()
-            assert value.brightness == pytest.approx(expected["brightness_pct"], abs=3)
-            assert 1e6 / value.kelvin == pytest.approx(
-                1e6 / expected["color_temp_kelvin"],
-                abs=9,
-            )
 
 
 async def test_preview_shows_and_restores(hass, freezer, client):

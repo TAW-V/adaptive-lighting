@@ -11,7 +11,6 @@ from homeassistant.components.adaptive_lighting.timeline import (
     SunTimes,
     TimelineEngine,
     ease,
-    keyframes_from_curve,
     mix,
 )
 from homeassistant.components.adaptive_lighting.timeline_store import PROFILE_SCHEMA
@@ -358,26 +357,3 @@ def _invalid(change):
 def test_invalid_profiles(change):
     with pytest.raises(vol.Invalid):
         PROFILE_SCHEMA(_invalid(change))
-
-
-def test_keyframes_from_a_curve():
-    """A day at 100 % with a dimmed night, and a scene from 21:30 to 7:00."""
-
-    def brightness(minute):
-        return min(100, max(10, 10 + (minute - 420) / 60 * 90))
-
-    samples = [
-        (minute, brightness(minute), 3000, minute < 420 or minute >= 1290)
-        for minute in range(0, 1440, 5)
-    ]
-    frames = keyframes_from_curve(samples, clock, "scene.evening", 6)
-    assert [kf["anchor"]["minute"] for kf in frames] == [420, 480, 1285, 1296]
-    assert frames[0]["transition"]["type"] == "fade"
-    assert frames[-1]["look"] == scene()
-    PROFILE_SCHEMA({"timelines": [timeline(frames)]})
-
-
-def test_keyframes_from_a_constant_curve():
-    samples = [(minute, 40, 3000, False) for minute in range(0, 1440, 5)]
-    frames = keyframes_from_curve(samples, clock, None, 0)
-    assert len(frames) == 1

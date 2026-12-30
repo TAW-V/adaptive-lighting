@@ -9,7 +9,37 @@ from homeassistant.core import callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.storage import Store
 
-from .const import DOMAIN
+from .const import (
+    CONF_ADAPT_UNTIL_SLEEP,
+    CONF_BRIGHTNESS_MODE,
+    CONF_BRIGHTNESS_MODE_TIME_DARK,
+    CONF_BRIGHTNESS_MODE_TIME_LIGHT,
+    CONF_COLOR_TEMP_MODE,
+    CONF_COLOR_TEMP_MODE_TIME_DARK,
+    CONF_COLOR_TEMP_MODE_TIME_LIGHT,
+    CONF_EVENING_BRIGHTNESS,
+    CONF_EVENING_COLOR_TEMP,
+    CONF_EVENING_DURATION,
+    CONF_EVENING_OFFSET,
+    CONF_MAX_BRIGHTNESS,
+    CONF_MAX_COLOR_TEMP,
+    CONF_MAX_SUNRISE_TIME,
+    CONF_MAX_SUNSET_TIME,
+    CONF_MIN_BRIGHTNESS,
+    CONF_MIN_COLOR_TEMP,
+    CONF_MIN_SUNRISE_TIME,
+    CONF_MIN_SUNSET_TIME,
+    CONF_SLEEP_MODE_SCENE,
+    CONF_SLEEP_MODE_SCENE_TRANSITION,
+    CONF_SUNRISE_OFFSET,
+    CONF_SUNRISE_TIME,
+    CONF_SUNSET_OFFSET,
+    CONF_SUNSET_TIME,
+    CONF_TRANSITION_UNTIL_SLEEP_AFTER_RAMP,
+    DOMAIN,
+    VALIDATION_TUPLES,
+    maybe_coerce,
+)
 from .timeline import (
     EASINGS,
     LAST_MINUTE,
@@ -88,7 +118,62 @@ _ANCHOR = vol.Any(
         _limits,
     ),
 )
+_TIMES = {
+    CONF_SUNRISE_TIME,
+    CONF_MIN_SUNRISE_TIME,
+    CONF_MAX_SUNRISE_TIME,
+    CONF_SUNSET_TIME,
+    CONF_MIN_SUNSET_TIME,
+    CONF_MAX_SUNSET_TIME,
+}
+# The options of a profile that a sun curve in a timeline can have its own value
+# for, stored the way the options are. What isn't set follows the profile.
+CURVE_OPTIONS = (
+    CONF_MIN_BRIGHTNESS,
+    CONF_MAX_BRIGHTNESS,
+    CONF_MIN_COLOR_TEMP,
+    CONF_MAX_COLOR_TEMP,
+    CONF_BRIGHTNESS_MODE,
+    CONF_BRIGHTNESS_MODE_TIME_DARK,
+    CONF_BRIGHTNESS_MODE_TIME_LIGHT,
+    CONF_COLOR_TEMP_MODE,
+    CONF_COLOR_TEMP_MODE_TIME_DARK,
+    CONF_COLOR_TEMP_MODE_TIME_LIGHT,
+    *sorted(_TIMES),
+    CONF_SUNRISE_OFFSET,
+    CONF_SUNSET_OFFSET,
+    CONF_EVENING_BRIGHTNESS,
+    CONF_EVENING_COLOR_TEMP,
+    CONF_EVENING_OFFSET,
+    CONF_EVENING_DURATION,
+    CONF_ADAPT_UNTIL_SLEEP,
+    CONF_TRANSITION_UNTIL_SLEEP_AFTER_RAMP,
+    CONF_SLEEP_MODE_SCENE,
+    CONF_SLEEP_MODE_SCENE_TRANSITION,
+)
+_MODES = vol.In(("default", "linear", "tanh"))
+
+
+def _curve_option(key: str, validation: Any) -> Any:
+    if key in (CONF_BRIGHTNESS_MODE, CONF_COLOR_TEMP_MODE):
+        return _MODES
+    if key == CONF_SLEEP_MODE_SCENE:
+        return vol.Any(None, _entity_id("scene", "script"))
+    validation = maybe_coerce(key, validation)
+    # None: no fixed time or limit, also if the profile has one.
+    return vol.Any(None, validation) if key in _TIMES else validation
+
+
+_CURVE_SETTINGS = {
+    vol.Optional(key): _curve_option(key, validation)
+    for key, _, validation in VALIDATION_TUPLES
+    if key in CURVE_OPTIONS
+}
 _LOOK = vol.Any(
+    {
+        vol.Required("type"): "sun",
+        vol.Optional("settings", default=dict): _CURVE_SETTINGS,
+    },
     {
         vol.Required("type"): "light",
         **_VALUES,
