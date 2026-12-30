@@ -26,6 +26,7 @@ nav = [
     { "Intensity" = "advanced/intensity.md" },
     { "Manual Control" = "advanced/manual-control.md" },
     { "Sleep Mode" = "advanced/sleep-mode.md" },
+    { "Timelines" = "advanced/timelines.md" },
   ] },
   { "See Also" = "see-also.md" },
 ]
