@@ -2028,10 +2028,15 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         are off (see `_activate_sleep_mode_scene`); if all lights are off,
         nothing is applied until one turns on.
 
-        A light that comes back from `unavailable` (a `"recovery"` context) is
-        re-sent its scene state if it doesn't match, unless it is manually
-        controlled. When this switch is (re)loaded (a `"turn_on"` context),
-        lights whose manual control was preserved are left alone.
+        Lights that are manually controlled when the regime is entered are left
+        alone, unless they just turned on or a takeover asks for the scene. They
+        get their scene state when their manual control ends: via a takeover, by
+        being turned off and on, or when it is automatically reset.
+
+        A light that comes back from `unavailable` (a `"recovery"` context) or
+        whose manual control is automatically reset (an `"autoreset"` context)
+        is re-sent its scene state if it doesn't match, unless it is manually
+        controlled.
         """
         if self._sleep_mode_scene is None:
             self._sleep_scene_active = False
@@ -2042,7 +2047,11 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             context,
             "scene",
         ) or is_our_context_id(context.parent_id, "scene")
-        triggered_by_recovery = is_our_context(context, "recovery")
+        # These re-send the scene only to the lights they are about.
+        triggered_by_recovery = is_our_context(context, "recovery") or is_our_context(
+            context,
+            "autoreset",
+        )
         instant = (triggered_by_service or triggered_by_light_on) and (
             not triggered_by_own_scene
         )
@@ -2081,12 +2090,13 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             await self._reapply_sleep_scene_after_recovery(lights, context)
             return True
         entering_lights = None
-        if entering and is_our_context(context, "turn_on"):
+        if entering and not triggered_by_service:
             all_lights = self._resolve_lights()
             automatic = [
                 light
                 for light in all_lights
                 if not self.manager.manual_control.get(light)
+                or light in (only_lights or [])
             ]
             if len(automatic) < len(all_lights):
                 entering_lights = automatic
@@ -2103,7 +2113,8 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             await self._activate_sleep_mode_scene(
                 context,
                 transition=0 if instant else None,
-                # Entering the regime applies the whole scene.
+                # Entering the regime applies the whole scene, except to
+                # manually controlled lights.
                 lights=only_lights if instant and not entering else entering_lights,
                 # A takeover only re-sends to the lights that don't match.
                 only_mismatching=triggered_by_service and not entering,
@@ -2738,10 +2749,11 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         lights: list[str] | None,
         context: Context,
     ) -> None:
-        """Re-send the scene to lights that came back from `unavailable`.
+        """Re-send the scene to lights that recovered or were automatically reset.
 
-        They may have lost power, and with it a scene transition that is still
-        running, so lights with a pending check are included.
+        Lights that came back from `unavailable` may have lost power, and with it
+        a scene transition that is still running, so lights with a pending check
+        are included.
         """
         for light in lights or []:
             await self.reapply_sleep_scene_if_mismatching(

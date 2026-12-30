@@ -1882,6 +1882,174 @@ async def test_sleep_mode_scene_reload_keeps_manual_lights(hass, manual):
         assert hass.states.get(ENTITY_LIGHT_2).attributes[ATTR_BRIGHTNESS] == 20
 
 
+def _at_time_after_sunset(hours=1):
+    sunset = SUNSET.replace(tzinfo=dt_util.DEFAULT_TIME_ZONE).astimezone(dt_util.UTC)
+    return patch(
+        "homeassistant.components.adaptive_lighting.color_and_brightness.utcnow",
+        return_value=sunset + datetime.timedelta(hours=hours),
+    )
+
+
+async def _interval_update(hass, switch):
+    await switch._update_attrs_and_maybe_adapt_lights(
+        context=switch.create_context("interval"),
+        transition=0,
+    )
+    await hass.async_block_till_done()
+
+
+async def _setup_manual_lights_before_regime(hass, manual_lights, extra_config=None):
+    """Both scene lights on, `manual_lights` set by hand to 77, regime not entered."""
+    switch, _ = await _setup_lights_and_switch_at_daytime(
+        hass,
+        {
+            CONF_SLEEP_MODE_SCENE: "scene.bedtime",
+            CONF_ADAPT_UNTIL_SLEEP: True,
+            CONF_SLEEP_MODE_SCENE_VERIFY_RETRIES: 0,
+            **(extra_config or {}),
+        },
+    )
+    await _setup_bedtime_scene(hass)
+    await _turn_lights(hass, SERVICE_TURN_ON, [ENTITY_LIGHT_1, ENTITY_LIGHT_2])
+    for light in manual_lights:
+        await hass.services.async_call(
+            LIGHT_DOMAIN,
+            SERVICE_TURN_ON,
+            {ATTR_ENTITY_ID: light, ATTR_BRIGHTNESS: 77},
+            blocking=True,
+        )
+    await hass.async_block_till_done()
+    assert not switch._sleep_scene_active
+    for light in manual_lights:
+        assert switch.manager.manual_control.get(light)
+    return switch
+
+
+@pytest.mark.parametrize(
+    "manual_lights",
+    [[ENTITY_LIGHT_1], [ENTITY_LIGHT_1, ENTITY_LIGHT_2]],
+)
+async def test_sleep_mode_scene_entering_skips_manual_lights(hass, manual_lights):
+    """Entering the regime on an interval leaves manually controlled lights alone."""
+    switch = await _setup_manual_lights_before_regime(hass, manual_lights)
+    scene_calls = []
+    hass.bus.async_listen(
+        EVENT_CALL_SERVICE,
+        callback(
+            lambda event: (
+                scene_calls.append(event) if event.data["domain"] == "scene" else None
+            ),
+        ),
+    )
+    calls = _record_scene_light_calls(hass)
+    automatic = {ENTITY_LIGHT_1, ENTITY_LIGHT_2} - set(manual_lights)
+    with _at_time_after_sunset():
+        for _ in range(3):  # Later intervals don't apply it either.
+            await _interval_update(hass, switch)
+            assert switch._sleep_scene_active
+        assert not scene_calls  # Never the whole scene.
+        for light in manual_lights:
+            assert not _scene_calls_for(calls, light)
+            assert hass.states.get(light).attributes[ATTR_BRIGHTNESS] == 77
+            assert switch.manager.manual_control.get(light)
+        for light in automatic:
+            assert len(_scene_calls_for(calls, light)) == 1
+            assert hass.states.get(light).attributes[ATTR_BRIGHTNESS] == 20
+
+
+@pytest.mark.parametrize("end", ["autoreset", "off_on", "service"])
+async def test_sleep_mode_scene_applied_when_manual_control_ends(hass, end):
+    """A light skipped on entry gets the scene once its manual control ends."""
+    switch = await _setup_manual_lights_before_regime(hass, [ENTITY_LIGHT_1])
+    with _at_time_after_sunset():
+        await _interval_update(hass, switch)
+        assert hass.states.get(ENTITY_LIGHT_1).attributes[ATTR_BRIGHTNESS] == 77
+        calls = _record_scene_light_calls(hass)
+        if end == "autoreset":
+            switch.manager.auto_reset_manual_control_times[ENTITY_LIGHT_1] = 0.05
+            switch.manager.set_manual_control_attributes(
+                ENTITY_LIGHT_1,
+                LightControlAttributes.ALL,
+            )
+            await asyncio.sleep(0.2)
+        elif end == "off_on":
+            await _turn_lights(hass, SERVICE_TURN_OFF, [ENTITY_LIGHT_1])
+            await _turn_lights(hass, SERVICE_TURN_ON, [ENTITY_LIGHT_1])
+        else:
+            await hass.services.async_call(
+                DOMAIN,
+                SERVICE_SET_MANUAL_CONTROL,
+                {
+                    ATTR_ENTITY_ID: switch.entity_id,
+                    CONF_LIGHTS: [ENTITY_LIGHT_1],
+                    CONF_MANUAL_CONTROL: False,
+                },
+                blocking=True,
+            )
+        await hass.async_block_till_done()
+        assert not switch.manager.manual_control.get(ENTITY_LIGHT_1)
+        light_1_calls = _scene_calls_for(calls, ENTITY_LIGHT_1)
+        assert len(light_1_calls) == 1
+        assert light_1_calls[0][ATTR_TRANSITION] == 0
+        assert hass.states.get(ENTITY_LIGHT_1).attributes[ATTR_BRIGHTNESS] == 10
+        assert not _scene_calls_for(calls, ENTITY_LIGHT_2)
+
+
+async def test_sleep_mode_scene_autoreset_does_not_turn_on_light(hass):
+    """The automatic reset of a light that is off doesn't turn it on."""
+    switch = await _setup_manual_lights_before_regime(hass, [ENTITY_LIGHT_1])
+    with _at_time_after_sunset():
+        await _interval_update(hass, switch)
+        await _turn_lights(hass, SERVICE_TURN_OFF, [ENTITY_LIGHT_1])
+        switch.manager.auto_reset_manual_control_times[ENTITY_LIGHT_1] = 0.05
+        switch.manager.set_manual_control_attributes(
+            ENTITY_LIGHT_1,
+            LightControlAttributes.ALL,
+        )
+        await asyncio.sleep(0.2)
+        await hass.async_block_till_done()
+        assert not switch.manager.manual_control.get(ENTITY_LIGHT_1)
+        assert hass.states.get(ENTITY_LIGHT_1).state == STATE_OFF
+
+
+async def test_sleep_mode_scene_entering_by_light_on_skips_manual_lights(hass):
+    """A light turning on enters the regime: it gets the scene, manual lights don't."""
+    switch = await _setup_manual_lights_before_regime(hass, [ENTITY_LIGHT_1])
+    await _turn_lights(hass, SERVICE_TURN_OFF, [ENTITY_LIGHT_2])
+    with _at_time_after_sunset():
+        await _turn_lights(hass, SERVICE_TURN_ON, [ENTITY_LIGHT_2])
+        assert switch._sleep_scene_active
+        assert hass.states.get(ENTITY_LIGHT_1).attributes[ATTR_BRIGHTNESS] == 77
+        assert hass.states.get(ENTITY_LIGHT_2).attributes[ATTR_BRIGHTNESS] == 20
+
+
+async def test_sleep_mode_scene_entering_without_take_over_control(hass):
+    """Without `take_over_control` changed lights aren't manual and get the scene."""
+    switch, _ = await _setup_lights_and_switch_at_daytime(
+        hass,
+        {
+            CONF_SLEEP_MODE_SCENE: "scene.bedtime",
+            CONF_ADAPT_UNTIL_SLEEP: True,
+            CONF_SLEEP_MODE_SCENE_VERIFY_RETRIES: 0,
+            CONF_TAKE_OVER_CONTROL: False,
+            CONF_DETECT_NON_HA_CHANGES: False,
+            CONF_ADAPT_ONLY_ON_BARE_TURN_ON: False,
+        },
+    )
+    await _setup_bedtime_scene(hass)
+    await _turn_lights(hass, SERVICE_TURN_ON, [ENTITY_LIGHT_1, ENTITY_LIGHT_2])
+    await hass.services.async_call(
+        LIGHT_DOMAIN,
+        SERVICE_TURN_ON,
+        {ATTR_ENTITY_ID: ENTITY_LIGHT_1, ATTR_BRIGHTNESS: 77},
+        blocking=True,
+    )
+    with _at_time_after_sunset():
+        await _interval_update(hass, switch)
+        assert hass.states.get(ENTITY_LIGHT_1).attributes[ATTR_BRIGHTNESS] == 10
+        assert hass.states.get(ENTITY_LIGHT_2).attributes[ATTR_BRIGHTNESS] == 20
+
+
 async def test_sleep_mode_scene_bare_turn_on_of_matching_light_sends_nothing(hass):
     """A bare `light.turn_on` of lights that already match the scene is a no-op."""
     await _enter_sleep_scene(hass, {CONF_SLEEP_MODE_SCENE_VERIFY_RETRIES: 0})
