@@ -44,7 +44,7 @@ from .test_switch import (
     _turn_lights,
     setup_lights_and_switch,
 )
-from .test_timeline import clock, keyframe, light, scene, timeline
+from .test_timeline import after, clock, kelvin, point, scene, sun, timeline
 
 try:
     from pytest_homeassistant.common import async_fire_time_changed
@@ -69,10 +69,14 @@ async def cancel_timers(hass):
 DATE = datetime.date(2026, 3, 2)
 DAY = timeline(
     [
-        keyframe("morning", clock(8 * 60), light(20, 2500), "fade", 0),
-        keyframe("noon", clock(12 * 60), light(60, 3500), "fade", 10),
-        keyframe("evening", clock(21 * 60), scene("scene.bedtime"), minutes=6),
+        point("morning", clock(8 * 60), 20, 0),
+        point("noon", clock(12 * 60), 60, 10),
     ],
+    [
+        point("morning", clock(8 * 60), kelvin(2500), 0),
+        point("noon", clock(12 * 60), kelvin(3500), 10),
+    ],
+    [scene("evening", clock(21 * 60), clock(8 * 60), "scene.bedtime", transition=6)],
 )
 
 
@@ -190,8 +194,11 @@ async def test_turning_on_is_intercepted(hass, freezer):
 
 async def test_lights_with_their_own_values(hass, freezer):
     """One command for two lights still gives each its own values."""
-    own = {ENTITY_LIGHT_2: {"brightness": 80, "color": {"rgb": [255, 0, 0]}}}
-    day = timeline([keyframe("a", clock(480), light(20, lights=own))])
+    red = {ENTITY_LIGHT_2: {"rgb": [255, 0, 0]}}
+    day = timeline(
+        [point("a", clock(480), 20, lights={ENTITY_LIGHT_2: 80})],
+        [point("a", clock(480), kelvin(3000), lights=red)],
+    )
     await setup_timeline(hass, freezer, day)
     assert brightness(hass, ENTITY_LIGHT_1) == 51
     assert brightness(hass, ENTITY_LIGHT_2) == 204
@@ -232,18 +239,18 @@ async def test_autoreset_returns_to_the_timeline(hass, freezer):
     assert brightness(hass, ENTITY_LIGHT_1) == 51
 
 
-async def test_scene_keyframe(hass, freezer):
+async def test_scene(hass, freezer):
     """The scene starts on time, with its transition, only for lights that are on."""
     switch = await setup_timeline(hass, freezer)
     calls = _record_scene_light_calls(hass)
     await _turn_lights(hass, SERVICE_TURN_OFF, [ENTITY_LIGHT_2])
-    await go_to(hass, freezer, 20, 53, 59)
+    await go_to(hass, freezer, 20, 59, 59)
     assert brightness(hass) == 153
-    await go_to(hass, freezer, 20, 54)
+    await go_to(hass, freezer, 21)
     assert switch._sleep_scene_active
     assert brightness(hass, ENTITY_LIGHT_1) == 10
     assert brightness(hass, ENTITY_LIGHT_2) is None
-    assert calls[0][ATTR_TRANSITION] == pytest.approx(360, abs=1)
+    assert calls[0][ATTR_TRANSITION] == 360
     count = len(calls)
     await go_to(hass, freezer, 22)
     assert len(calls) == count  # Not sent again on every interval.
@@ -251,7 +258,7 @@ async def test_scene_keyframe(hass, freezer):
     await turn_on(hass, entity_id=ENTITY_LIGHT_2)
     assert brightness(hass, ENTITY_LIGHT_2) == 20
     assert calls[-1][ATTR_TRANSITION] == 0
-    # The next keyframe takes the lights back.
+    # At its end the lights are taken back.
     freezer.move_to(local(8, 0, 1, DATE + datetime.timedelta(1)))
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
@@ -259,8 +266,11 @@ async def test_scene_keyframe(hass, freezer):
     assert brightness(hass, ENTITY_LIGHT_1) == 51
 
 
-async def test_scene_keyframe_skips_manual_lights(hass, freezer):
-    """They keep their state during the scene and after it."""
+async def test_scene_skips_manual_lights(hass, freezer):
+    """They keep their state during the scene; its end releases them.
+
+    That is what `sleep_mode_scene` does without a timeline.
+    """
     switch = await setup_timeline(hass, freezer)
     await turn_on(hass, entity_id=ENTITY_LIGHT_1, brightness=200)
     await go_to(hass, freezer, 21)
@@ -269,9 +279,9 @@ async def test_scene_keyframe_skips_manual_lights(hass, freezer):
     freezer.move_to(local(9, date=DATE + datetime.timedelta(1)))
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
-    assert brightness(hass, ENTITY_LIGHT_1) == 200
+    assert brightness(hass, ENTITY_LIGHT_1) == 51
     assert brightness(hass, ENTITY_LIGHT_2) == 51
-    assert switch.manager.manual_control[ENTITY_LIGHT_1]
+    assert not switch.manager.manual_control[ENTITY_LIGHT_1]
 
 
 async def test_scene_for_members_of_a_group(hass, freezer):
@@ -288,10 +298,8 @@ async def test_scene_for_members_of_a_group(hass, freezer):
         hass,
         switch,
         timeline(
-            [
-                keyframe("a", clock(480), light(50), "fade", 0),
-                keyframe("s", clock(1200), scene("scene.members")),
-            ],
+            [point("a", clock(480), 50, 0)],
+            scenes=[scene("s", clock(1200), entity_id="scene.members")],
         ),
     )
     assert brightness(hass, "light.light_4") == 128
@@ -300,8 +308,8 @@ async def test_scene_for_members_of_a_group(hass, freezer):
     assert brightness(hass, "light.light_5") == 20
 
 
-async def test_blending_from_the_values_of_a_scene(hass, freezer):
-    """A blend after a scene starts at what the scene showed."""
+async def test_values_of_a_scene(hass, freezer):
+    """The editor shows what the lights do in a scene."""
     freezer.move_to(local(9))
     switch, _ = await setup_lights_and_switch(hass)
     scenes = [
@@ -338,10 +346,10 @@ async def test_blending_from_the_values_of_a_scene(hass, freezer):
 async def test_from_one_scene_to_another(hass, freezer):
     switch = await setup_timeline(hass, freezer, hour=19)
     day = timeline(
-        [
-            keyframe("a", clock(480), light(50)),
-            keyframe("s", clock(1200), scene("scene.bedtime")),
-            keyframe("t", clock(1260), scene("script.night")),
+        [point("a", clock(480), 50)],
+        scenes=[
+            scene("s", clock(1200), clock(1260), "scene.bedtime"),
+            scene("t", clock(1260), None, "script.night"),
         ],
     )
     ran = []
@@ -361,7 +369,7 @@ async def test_sleep_mode_goes_before_the_timeline(hass, freezer):
     await hass.services.async_call("switch", SERVICE_TURN_ON, sleep, blocking=True)
     await hass.async_block_till_done()
     assert brightness(hass) == round(0.05 * 255)
-    await go_to(hass, freezer, 21)  # The scene keyframe is ignored.
+    await go_to(hass, freezer, 21)  # The scene of the timeline is ignored.
     assert brightness(hass) == round(0.05 * 255)
     await hass.services.async_call("switch", SERVICE_TURN_OFF, sleep, blocking=True)
     await hass.async_block_till_done()
@@ -369,14 +377,14 @@ async def test_sleep_mode_goes_before_the_timeline(hass, freezer):
 
 
 async def test_auto_on(hass, freezer):
-    """Only a keyframe with `auto_on` turns on lights that are off."""
+    """Only a point or scene with `auto_on` turns on lights that are off."""
     day = timeline(
         [
-            keyframe("a", clock(480), light(20), "fade", 0),
-            keyframe("b", clock(600), light(40), "fade", 0),
-            keyframe("c", clock(720), light(60), "fade", 0, auto_on=True),
-            keyframe("d", clock(1200), scene("scene.bedtime"), auto_on=True),
+            point("a", clock(480), 20, 0),
+            point("b", clock(600), 40, 0),
+            point("c", clock(720), 60, 0, auto_on=True),
         ],
+        scenes=[scene("d", clock(1200), None, "scene.bedtime", auto_on=True)],
     )
     await setup_timeline(hass, freezer, day)
     both = [ENTITY_LIGHT_1, ENTITY_LIGHT_2]
@@ -394,7 +402,7 @@ async def test_auto_on(hass, freezer):
 
 
 async def test_missed_auto_on_is_not_caught_up(hass, freezer):
-    day = timeline([keyframe("c", clock(720), light(60), "fade", 0, auto_on=True)])
+    day = timeline([point("c", clock(720), 60, 0, auto_on=True)])
     await setup_timeline(hass, freezer, day)
     await _turn_lights(hass, SERVICE_TURN_OFF, [ENTITY_LIGHT_1])
     await go_to(hass, freezer, 13)
@@ -409,7 +417,7 @@ async def test_intensity_dims_the_timeline(hass, freezer):
 
 
 async def test_select(hass, freezer):
-    weekend = timeline([keyframe("a", clock(480), light(80))], (5, 6), "Weekend")
+    weekend = timeline([point("a", clock(480), 80)], days=(5, 6), name="Weekend")
     week = {**DAY, "days": list(range(5)), "name": "Workday"}
     switch = await setup_timeline(hass, freezer, week, weekend)
     (select,) = hass.states.async_all("select")
@@ -443,7 +451,7 @@ async def test_removing_the_profile_removes_its_timelines(hass, freezer, hass_st
     entry_id = switch._config_entry.entry_id
     assert (
         entry_id
-        in hass_storage["adaptive_lighting.timeline_tracks"]["data"]["profiles"]
+        in hass_storage["adaptive_lighting.timeline_points"]["data"]["profiles"]
     )
     await hass.config_entries.async_remove(entry_id)
     await hass.async_block_till_done()
@@ -487,7 +495,9 @@ async def test_list_save_and_import(hass, freezer, client):
     assert item["lights"] == [ENTITY_LIGHT_1, ENTITY_LIGHT_2]
     assert item["profile"]["timelines"][0]["name"] == "Daily"
     entry_id = item["entry_id"]
-    imported = (await ws(client, "import", entry_id=entry_id))["result"]
+    result = (await ws(client, "import", entry_id=entry_id))["result"]
+    assert result["differences"] == []
+    imported = result["profile"]
     result = await ws(client, "save", entry_id=entry_id, profile=imported)
     assert result["result"] == imported
     result = await ws(client, "save", entry_id=entry_id, profile={"timelines": 3})
@@ -499,29 +509,66 @@ async def test_list_save_and_import(hass, freezer, client):
     assert not switch.follows_timeline
 
 
-async def test_evaluate_and_year(hass, freezer, client):
+async def evaluate(client, switch, day, date=DATE):
+    result = await ws(
+        client,
+        "evaluate",
+        entry_id=switch._config_entry.entry_id,
+        profile={"timelines": [day]},
+        timeline_id=day["id"],
+        date=date.isoformat(),
+    )
+    assert result["success"], result
+    return result["result"]
+
+
+async def test_evaluate(hass, freezer, client):
     switch = await setup_timeline(hass, freezer)
+    result = await evaluate(client, switch, DAY)
+    for track in ("brightness", "color"):
+        assert [
+            (p["id"], p["minute"], p["start"]) for p in result["points"][track]
+        ] == [
+            ("morning", 480, 480),
+            ("noon", 720, 710),
+        ]
+    (night,) = result["points"]["scenes"]
+    assert (night["minute"], night["end"]) == (1260, 1440 + 480)
+    assert night["end_on"] == {"days": 1, "minute": 480, "natural": 480, "held": None}
+    samples = {sample["minute"]: sample for sample in result["samples"]}
+    assert samples[600]["brightness"] == 20
+    assert samples[600]["scene"] is None
+    assert samples[1300]["scene"] == "scene.bedtime"
+    assert samples[1300]["brightness"] == 60  # Of the points below it.
+    assert samples[1300]["scene_rgb"] is None  # This scene doesn't set a color.
+    assert samples[0]["scene"] == "scene.bedtime"  # Since the evening before.
+    assert result["sun"]["dawn"] < result["sun"]["sunrise"] < result["sun"]["noon"]
     draft = {
         "entry_id": switch._config_entry.entry_id,
-        "profile": PROFILE_SCHEMA({"timelines": [DAY]}),
+        "profile": {"timelines": [DAY]},
         "timeline_id": "daily",
         "date": DATE.isoformat(),
     }
-    result = (await ws(client, "evaluate", **draft))["result"]
-    for day in result["tracks"].values():
-        assert [kf["id"] for kf in day["keyframes"]] == ["morning", "noon", "evening"]
-        assert day["keyframes"][2]["start"] == 21 * 60 - 6
-    samples = {sample["minute"]: sample for sample in result["samples"]}
-    assert samples[600]["brightness"] == 20
-    assert samples[1300]["scene"] == "scene.bedtime"
-    assert samples[1300]["rgb"] is None  # This scene doesn't set a color.
-    assert samples[0]["scene"] == "scene.bedtime"  # Since the evening before.
-    result = (await ws(client, "year", track="color", keyframe_id="noon", **draft))[
-        "result"
-    ]
-    assert {minute for _, minute in result} == {720}
-    result = await ws(client, "evaluate", **{**draft, "timeline_id": "other"})
-    assert not result["success"]
+    for change in ({"timeline_id": "other"}, {"date": "x"}, {"entry_id": "x"}):
+        assert not (await ws(client, "evaluate", **{**draft, **change}))["success"]
+
+
+async def test_evaluate_says_why_a_point_is_where_it_is(hass, freezer, client):
+    switch = await setup_timeline(hass, freezer)
+    day = timeline(
+        [
+            point("a", sun(earliest=21 * 60), 80),
+            point("b", after("brightness", "a", -30), 50),
+            point("c", after("brightness", "b", 60), 20),
+        ],
+    )
+    a, b, c = (await evaluate(client, switch, day))["points"]["brightness"]
+    assert (a["held"], a["minute"]) == ("earliest", 21 * 60)
+    assert a["natural"] < 19 * 60
+    assert b["held"] == "order"
+    assert b["natural"] == 20 * 60 + 30
+    assert b["minute"] >= a["minute"]
+    assert (c["held"], c["minute"]) == (None, 21 * 60 + 30)
 
 
 async def test_preview_shows_and_restores(hass, freezer, client):
@@ -566,7 +613,10 @@ async def test_preview_shows_and_restores(hass, freezer, client):
 
 
 async def test_preview_does_not_run_scripts(hass, freezer, client):
-    day = timeline([keyframe("s", clock(480), scene("script.night"))])
+    day = timeline(
+        [point("a", clock(480), 50)],
+        scenes=[scene("s", clock(480), clock(900), "script.night")],
+    )
     switch = await setup_timeline(hass, freezer)
     entry_id = switch._config_entry.entry_id
     await ws(client, "preview", entry_id=entry_id)
@@ -599,28 +649,6 @@ async def test_lights_option_is_used(hass, freezer):
     switch = await setup_timeline(hass, freezer)
     assert ENTITY_LIGHT_3 not in switch._config_entry.data[CONF_LIGHTS]
     assert hass.states.get(ENTITY_LIGHT_3).state == STATE_OFF
-
-
-async def test_overlaps_are_found_per_day(hass, freezer, client):
-    """Keyframes that move together through the year don't meet."""
-    switch = await setup_timeline(hass, freezer)
-    sunset = {"type": "sun", "event": "sunset"}
-    day = timeline(
-        [
-            keyframe("a", {**sunset, "offset": -60}, light(80)),
-            keyframe("b", {**sunset, "offset": -30}, light(50)),
-            keyframe("c", clock(19 * 60), light(20)),
-        ],
-    )
-    result = await ws(
-        client,
-        "evaluate",
-        entry_id=switch._config_entry.entry_id,
-        profile={"timelines": [day]},
-        timeline_id="daily",
-        date=DATE.isoformat(),
-    )
-    assert result["result"]["tracks"]["color"]["overlaps"] == ["b"]
 
 
 async def test_panel_is_only_added_with_a_frontend(hass):

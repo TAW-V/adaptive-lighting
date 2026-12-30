@@ -5,10 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import hashlib
-import itertools
 import logging
-import math
-from dataclasses import asdict
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -33,20 +30,16 @@ from homeassistant.helpers.state import async_reproduce_state
 from .const import DOMAIN
 from .switch import AdaptiveSwitch, _loaded_switches
 from .timeline import (
-    BRIGHTNESS,
-    COLOR,
     LAST_MINUTE,
     SCENES,
     SELECT_AUTOMATIC,
+    SUN_EVENTS,
     TRACKS,
-    Curve,
     TimelineEngine,
-    curve_moments,
 )
 from .timeline_store import PROFILE_SCHEMA, async_get_timeline_store
 
 if TYPE_CHECKING:
-    from .color_and_brightness import SunLightSettings
     from .timeline import Position
 
 _LOGGER = logging.getLogger(__name__)
@@ -92,9 +85,7 @@ def async_register_commands(hass: HomeAssistant) -> None:
         ws_list,
         ws_save,
         ws_evaluate,
-        ws_year,
         ws_import,
-        ws_points,
         ws_preview,
         ws_preview_show,
     ):
@@ -107,62 +98,6 @@ def _find_switch(hass: HomeAssistant, entry_id: str) -> AdaptiveSwitch:
             return switch
     msg = "this Adaptive Lighting profile is not loaded"
     raise vol.Invalid(msg)
-
-
-def _check_curves(
-    switch: AdaptiveSwitch,
-    engine: TimelineEngine,
-    dates: list[datetime.date],
-) -> None:
-    """Reject sun curves that can't be calculated, or lack a moment that is used."""
-    for timeline in engine.timelines:
-        used = {
-            (anchor["track"], anchor["id"], anchor["moment"]): keyframe
-            for track in (*TRACKS, SCENES)
-            for keyframe in timeline[track]
-            if (anchor := keyframe["anchor"])["type"] == "point" and anchor["moment"]
-        }
-        for track in TRACKS:
-            for keyframe in timeline[track]:
-                options = engine.curve_options(timeline, track, keyframe)
-                if options is None:
-                    continue
-                curve = switch._curve(options)
-                if options:
-                    _check_curve(curve, dates)
-                kinds = {
-                    kind for t, i, kind in used if (t, i) == (track, keyframe["id"])
-                }
-                if kinds:
-                    found = {
-                        moment.kind
-                        for date in dates[:: max(1, len(dates) // 12)]
-                        for moment in curve_moments(curve, track, date)
-                    }
-                    if not kinds <= found:
-                        msg = "a point depends on a moment that the sun curve no longer has"
-                        raise vol.Invalid(msg)
-
-
-def _check_curve(curve: Curve, dates: list[datetime.date]) -> None:
-    settings = curve.settings
-    if (
-        settings.min_brightness > settings.max_brightness
-        or settings.min_color_temp > settings.max_color_temp
-    ):
-        msg = "the lowest value of the sun curve is above the highest"
-        raise vol.Invalid(msg)
-    for date in dates:
-        noon = datetime.datetime.combine(
-            date,
-            datetime.time(12),
-            tzinfo=settings.timezone,
-        )
-        try:
-            settings.sun.sun_events(noon)
-        except ValueError as err:
-            msg = "with these times, sunrise and sunset are not in order"
-            raise vol.Invalid(msg) from err
 
 
 def _draft_engine(
@@ -184,11 +119,6 @@ def _draft_engine(
     if date is None:
         error = "invalid date"
         raise vol.Invalid(error)
-    _check_curves(
-        switch,
-        engine,
-        [date + timedelta(days=days) for days in range(-2, 3)],
-    )
     engine.show_on(date, timeline["id"])
     return switch, engine, timeline, date
 
@@ -224,7 +154,6 @@ async def ws_list(
             ),
             "lights": switch._resolve_lights(),
             "profile": store.get(switch._config_entry.entry_id),
-            "curve": switch.curve_options(),
         }
         for switch in _loaded_switches(hass)
     ]
@@ -256,15 +185,8 @@ async def ws_save(
     """Save the timelines of a profile."""
     store = await async_get_timeline_store(hass)
     try:
-        switch = _find_switch(hass, msg["entry_id"])
+        _find_switch(hass, msg["entry_id"])
         profile = msg["profile"] and PROFILE_SCHEMA(msg["profile"])
-        if profile:
-            start = dt_util.now().date()
-            _check_curves(
-                switch,
-                switch.create_timeline_engine(profile),
-                [start + timedelta(days=days) for days in range(0, 367, 3)],
-            )
         await store.async_set(msg["entry_id"], profile)
     except vol.Invalid as err:
         connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(err))
@@ -280,59 +202,32 @@ _DRAFT = {
 }
 
 
-def _overlaps(
-    engine: TimelineEngine,
-    timeline: dict[str, Any],
-    track: str,
-    year: int,
-) -> list[str]:
-    """Return keyframes that meet their neighbour somewhere in the year."""
-    ordered = engine.ordered(timeline, track, year)
-    start = datetime.date(year, 1, 1)
-    overlaps = set()
-    for day in range(0, 365, 5):
-        date = start + timedelta(days=day)
-        minutes = [engine.minute_on(timeline, keyframe, date) for keyframe in ordered]
-        for keyframe, minute, following in zip(
-            ordered,
-            minutes,
-            minutes[1:],
-            strict=False,
-        ):
-            if minute >= following:
-                overlaps.add(keyframe["id"])
-    return [keyframe["id"] for keyframe in ordered if keyframe["id"] in overlaps]
-
-
 def _sample(
     switch: AdaptiveSwitch,
     position: Position,
     light: str | None,
 ) -> dict[str, Any]:
-    """Get what the lights show, and which tracks are in a scene."""
-    scenes = {track.scene for track in position.tracks} - {None}
-    known = True
-    if scenes:
-        # Scenes only say what each light shows; take the first that is in it.
-        lights = [light] if light else switch._resolve_lights()
-        found = (
-            item
-            for item in lights
-            for scene in scenes
-            if switch._scene_light_value(scene, item) is not None
-        )
-        light = next(found, light)
-        known = position.scene is None or light is not None
-    value = position.value(light) if known else None
-    if value is not None and position.scene is not None:
-        value = switch._scene_light_value(position.scene, light)
-    return {
+    """Get what the lights show according to the points, and the scene if any."""
+    value = position.value(light)
+    sample = {
         "scene": position.scene,
-        "scenes": [track.scene for track in position.tracks],
-        "brightness": round(value.brightness, 1) if value else None,
-        "kelvin": value.kelvin if value else None,
-        "rgb": value.rgb if value else None,
+        "brightness": round(value.brightness, 1),
+        "kelvin": value.kelvin,
+        "rgb": value.rgb,
     }
+    if position.scene is not None:
+        # Scenes only say what each light shows; take the first that is in it.
+        shown = next(
+            (
+                found
+                for item in ([light] if light else switch._resolve_lights())
+                if (found := switch._scene_light_value(position.scene, item))
+            ),
+            None,
+        )
+        sample["scene_rgb"] = shown.rgb if shown else None
+        sample["scene_brightness"] = round(shown.brightness, 1) if shown else None
+    return sample
 
 
 @websocket_api.websocket_command(
@@ -355,20 +250,58 @@ def ws_evaluate(
     except vol.Invalid as err:
         connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(err))
         return
+    light = msg.get("light")
     minutes = {*range(0, LAST_MINUTE, 10), LAST_MINUTE}
-    tracks = {
-        track: _track_day(switch, engine, timeline, track, date, minutes)
-        for track in TRACKS
-    }
-    midnight = engine.moment(date, 0)
+    points: dict[str, list[dict[str, Any]]] = {}
+    for track in TRACKS:
+        points[track] = []
+        for line in engine.day(track, date):
+            timing = engine.timing(timeline, track, line.point["anchor"], date)
+            at, start = engine.minute(date, line.at), engine.minute(date, line.start)
+            points[track].append(
+                {
+                    "id": line.point["id"],
+                    "minute": round(at, 1),
+                    "start": round(start, 1),
+                    # Where it would be without its limits.
+                    "natural": round(engine.minute(date, timing.natural), 1),
+                    # Why it isn't there.
+                    "held": "order" if line.at > timing.at + 1 else timing.held,
+                },
+            )
+            # More detail where the value changes, except on long straight parts.
+            step = max(3, int(at - start) // 16)
+            minutes |= {*range(int(start), int(at) + 1, step), int(at), int(at) + 1}
+    scenes = []
+    for start, end, scene in engine.scenes_on(date):
+        timing = engine.timing(timeline, SCENES, scene.item["anchor"], date)
+        shown = {
+            "id": scene.item["id"],
+            "minute": round(engine.minute(date, start), 1),
+            "end": round(engine.minute(date, end), 1),
+            "held": timing.held,
+            "natural": round(engine.minute(date, timing.natural), 1),
+        }
+        if (anchor := scene.item["end"]) is not None:
+            # In minutes of its own day, which is usually the next one.
+            days = 0 if engine.timing(timeline, SCENES, anchor, date).at > start else 1
+            day = date + timedelta(days=days)
+            timing = engine.timing(timeline, SCENES, anchor, day)
+            shown["end_on"] = {
+                "days": days,
+                "minute": round(engine.minute(day, timing.at), 1),
+                "held": timing.held,
+                "natural": round(engine.minute(day, timing.natural), 1),
+            }
+        scenes.append(shown)
+    for days in (-1, 0):
+        for start, end, _ in engine.scenes_on(date + timedelta(days=days)):
+            for at in (engine.minute(date, start), engine.minute(date, end)):
+                minutes |= {int(at) - 1, int(at), int(at) + 1}
     samples = [
         {
             "minute": minute,
-            **_sample(
-                switch,
-                engine.position(max(midnight, engine.moment(date, minute))),
-                msg.get("light"),
-            ),
+            **_sample(switch, engine.position(engine.moment(date, minute)), light),
         }
         for minute in sorted(minutes)
         if 0 <= minute <= LAST_MINUTE
@@ -376,114 +309,11 @@ def ws_evaluate(
     connection.send_result(
         msg["id"],
         {
-            "tracks": tracks,
+            "points": {**points, SCENES: scenes},
             "samples": samples,
-            "sunrise": round(engine.sun.minute("sunrise", 0, date)),
-            "sunset": round(engine.sun.minute("sunset", 0, date)),
+            # The height is what the editor starts with.
+            "sun": {e: round(engine.sun.minute(e, 5, date), 1) for e in SUN_EVENTS},
         },
-    )
-
-
-def _track_day(
-    switch: AdaptiveSwitch,
-    engine: TimelineEngine,
-    timeline: dict[str, Any],
-    track: str,
-    date: datetime.date,
-    minutes: set[int],
-) -> dict[str, Any]:
-    """Describe a day of one track; adds the minutes to calculate it on."""
-    keyframes = []
-    previous = engine.day(track, date - timedelta(days=1))[-1]
-    for (keyframe, minute), occurrence in zip(
-        engine.minutes(timeline, track, date),
-        engine.day(track, date),
-        strict=True,
-    ):
-        change = (occurrence.at - engine._start(previous, occurrence)).total_seconds()
-        start = minute - change / 60
-        keyframes.append(
-            {
-                "id": keyframe["id"],
-                "scene": keyframe["look"]["type"] == "scene",
-                "minute": round(minute, 1),
-                "start": round(start, 1),
-                "span": [
-                    round(m, 1) for m in engine.span(timeline, keyframe, date.year)
-                ],
-            },
-        )
-        minutes |= {m for m in (int(minute), int(minute) + 1, int(start)) if m >= 0}
-        previous = occurrence
-    moments = []
-    for keyframe in timeline[track]:
-        options = engine.curve_options(timeline, track, keyframe)
-        if options is None:
-            continue
-        for moment in curve_moments(switch._curve(options), track, date):
-            # Only while the lights follow this curve.
-            position = engine.position(engine.moment(date, moment.minute + 0.1))
-            following = getattr(position, track)
-            if (
-                following.curve is not None
-                and following.previous.keyframe["id"] == keyframe["id"]
-            ):
-                moments.append({"keyframe": keyframe["id"], **asdict(moment)})
-                minutes |= {int(moment.minute), int(moment.minute) + 1}
-    # The value changes quickly between these.
-    times = {moment["kind"]: int(moment["minute"]) for moment in moments}
-    for first, last in (
-        ("sunrise", "bright"),
-        ("dimming", "scene"),
-        ("dimming", "dimmed"),
-    ):
-        if first in times and last in times:
-            minutes |= {*range(times[first], times[last], 3), times[last] - 1}
-    return {
-        "keyframes": keyframes,
-        "moments": moments,
-        "overlaps": _overlaps(engine, timeline, track, date.year),
-    }
-
-
-@websocket_api.websocket_command(
-    {
-        vol.Required("type"): "adaptive_lighting/timeline/year",
-        **_DRAFT,
-        vol.Required("track"): vol.In((*TRACKS, SCENES)),
-        vol.Required("keyframe_id"): str,
-    },
-)
-@websocket_api.require_admin
-@callback
-def ws_year(
-    hass: HomeAssistant,
-    connection: websocket_api.ActiveConnection,
-    msg: dict[str, Any],
-) -> None:
-    """Calculate the time of one keyframe through the year."""
-    try:
-        _, engine, timeline, date = _draft_engine(hass, msg)
-        keyframe = next(
-            (k for k in timeline[msg["track"]] if k["id"] == msg["keyframe_id"]),
-            None,
-        )
-        if keyframe is None:
-            error = "unknown keyframe"
-            raise vol.Invalid(error)  # noqa: TRY301
-    except vol.Invalid as err:
-        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(err))
-        return
-    start = datetime.date(date.year, 1, 1)
-    connection.send_result(
-        msg["id"],
-        [
-            [
-                day,
-                round(engine.minute_on(timeline, keyframe, start + timedelta(day)), 1),
-            ]
-            for day in range(0, 365, 5)
-        ],
     )
 
 
@@ -500,19 +330,10 @@ def ws_import(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Return a draft that does exactly what the profile does now.
-
-    Both tracks follow the sun curve all day. They have no settings of their own,
-    so they use those of the profile.
-    """
+    """Get a timeline that does the same as the profile does without one."""
     try:
-        _find_switch(hass, msg["entry_id"])
-    except vol.Invalid as err:
-        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(err))
-        return
-    connection.send_result(
-        msg["id"],
-        PROFILE_SCHEMA(
+        switch = _find_switch(hass, msg["entry_id"])
+        profile = PROFILE_SCHEMA(
             {
                 "selection": SELECT_AUTOMATIC,
                 "timelines": [
@@ -520,292 +341,17 @@ def ws_import(
                         "id": "daily",
                         "name": "Every day",
                         "days": list(range(7)),
-                        **{
-                            track: [
-                                {
-                                    "id": "curve",
-                                    "anchor": {"type": "clock", "minute": 0},
-                                    "transition": {"type": "fade"},
-                                    "look": {"type": "sun"},
-                                },
-                            ]
-                            for track in TRACKS
-                        },
+                        **switch.points(),
                     },
                 ],
             },
-        ),
-    )
-
-
-# How far own points may be from the sun curve they replace, on the shown day:
-# in percent and in mired, because that is how color temperatures blend.
-_CLOSE = {BRIGHTNESS: 1.5, COLOR: 3.0}
-_MOST_POINTS = 16
-
-
-def _sun_minutes(settings: SunLightSettings, date: datetime.date) -> tuple[int, int]:
-    """Minute of the sunrise and sunset of a sun curve."""
-    sunrise, sunset = (
-        at.astimezone(settings.timezone)
-        for at in (settings.sun.sunrise(date), settings.sun.sunset(date))
-    )
-    return sunrise.hour * 60 + sunrise.minute, sunset.hour * 60 + sunset.minute
-
-
-def _corners(curve: list[float], first: int, last: int, close: float) -> list[int]:
-    """Minutes in between where straight lines that stay close to a curve can meet."""
-    corners = []
-    start = first
-    while start < last:
-        end, low, high = start + 1, -math.inf, math.inf
-        begin = curve[start % 1440]
-        for minute in range(start + 1, last + 1):
-            rise, length = curve[minute % 1440] - begin, minute - start
-            if low <= rise / length <= high:
-                end = minute
-            # A line from the start has to pass this minute between these slopes.
-            low = max(low, (rise - close) / length)
-            high = min(high, (rise + close) / length)
-            if low > high:
-                break
-        if end < last:
-            corners.append(end)
-        start = end
-    return corners
-
-
-def _fit(
-    curve: list[float],
-    points: list[int],
-    close: float,
-    *,
-    wraps: bool,
-) -> list[int]:
-    """Add minutes to these points, so that lines between them resemble a curve."""
-    pairs = list(itertools.pairwise(points))
-    if wraps:
-        pairs.append((points[-1], points[0] + 1440))
-    while True:
-        extra = {
-            minute % 1440
-            for first, last in pairs
-            for minute in _corners(curve, first, last, close)
-        }
-        if len(points) + len(extra) <= _MOST_POINTS:
-            return sorted({*points, *extra})
-        close *= 1.25
-
-
-def _own_points(  # noqa: PLR0915
-    switch: AdaptiveSwitch,
-    curve: Curve,
-    track: str,
-    date: datetime.date,
-) -> list[dict[str, Any]]:
-    """Replace a sun curve by keyframes that resemble it on a date.
-
-    The points at sunrise, sunset and the evening follow the sun like the curve
-    does, and the others keep their distance to one of these.
-    """
-    settings, tz = curve.settings, curve.settings.timezone
-    midnight = datetime.datetime.combine(date, datetime.time(), tzinfo=tz)
-
-    def level(minute: float) -> float:
-        whole = int(minute)
-        time = datetime.time(whole // 60, whole % 60)
-        local = datetime.datetime.combine(midnight.date(), time, tzinfo=tz)
-        values = settings.brightness_and_color(local, is_sleep=False)
-        if track == COLOR:
-            return 1e6 / values["color_temp_kelvin"]
-        return float(values["brightness_pct"])
-
-    curve_at = [level(minute) for minute in range(LAST_MINUTE + 1)]
-    moments = {m.kind: round(m.minute) for m in curve_moments(curve, track, date)}
-    sunrise, sunset = _sun_minutes(settings, date)
-    # The scene of the night, if there is one, has the lights until sunrise.
-    until = moments.get("scene", LAST_MINUTE + 1)
-    used = range(sunrise if "scene" in moments else 0, min(until, LAST_MINUTE + 1))
-    # The evening follows the real sunset, so it needs points of its own.
-    evening = {moments[k] for k in ("evening", "evening_full") if k in moments}
-    evening = {m for m in evening if min(abs(m - sunrise), abs(m - sunset)) > 1}
-    points = sorted({sunrise, sunset, *evening} & {*used, sunset})
-    if "scene" in moments:
-        points = sorted({*points, used[-1]})
-    # Without that scene, the last line goes on past midnight.
-    points = _fit(curve_at, points, _CLOSE[track], wraps="scene" not in moments)
-
-    keyframes = []
-    ids = {sunrise: "sunrise", sunset: "sunset"}
-    fixed = sorted({sunrise, sunset, *evening} & {*points})
-    stretches = track == COLOR and settings.color_temp_mode == "default"
-    limited = (
-        settings.sunset_time or settings.min_sunset_time or settings.max_sunset_time
-    )
-    sun = switch.create_timeline_engine({"timelines": [], "selection": ""}).sun
-
-    def follow(event: str, minute: int, share: int) -> dict[str, Any]:
-        """At this minute today, and moving with a share of the sun's changes."""
-        middle = sum(sun.year_range(event, 0, date.year)) / 2
-        at = middle + (sun.minute(event, 0, date) - middle) * share / 100
-        return {
-            "type": "sun",
-            "event": event,
-            "offset": minute - round(at),
-            "follow": share,
-        }
-
-    for minute in points:
-        if minute in ids:
-            event = ids[minute]
-            time = getattr(settings, f"{event}_time")
-            offset = getattr(settings, f"{event}_offset").total_seconds() / 60
-            limits = (
-                getattr(settings, f"{end}_{event}_time") for end in ("min", "max")
-            )
-            earliest, latest = (t and t.hour * 60 + t.minute for t in limits)
-            anchor = (
-                {"type": "clock", "minute": minute}
-                if time
-                else {
-                    "type": "sun",
-                    "event": event,
-                    "offset": offset,
-                    "earliest": earliest,
-                    "latest": latest,
-                }
-            )
-        else:
-            # Between the same two as today, to keep the order on other days.
-            earlier = [p for p in fixed if p < minute][-1:]
-            later = [p for p in fixed if p > minute][:1]
-            if minute in evening:
-                anchor = follow("sunset", minute, 100)
-            elif stretches and earlier == [sunrise] and later:
-                # This curve gets longer and shorter with the day, so its points
-                # move less the closer they are to the middle.
-                part = (minute - sunrise) / (later[0] - sunrise)
-                moves = later[0] in evening or not limited
-                share = round(100 * (1 - part - (part if moves else 0)))
-                anchor = follow(
-                    "sunrise" if share > 0 else "sunset",
-                    minute,
-                    abs(share),
-                )
-            else:
-                near = min(earlier + later, key=lambda p: abs(p - minute))
-                anchor = {
-                    "type": "point",
-                    "track": track,
-                    "id": ids.get(near, f"p{near}"),
-                    "offset": minute - near,
-                }
-        value = curve_at[minute]
-        keyframes.append(
-            {
-                "id": ids.get(minute, f"p{minute}"),
-                "anchor": anchor,
-                "transition": {
-                    "type": "fade" if minute == used.start > 0 else "blend",
-                },
-                "look": {
-                    "type": "value",
-                    track: (
-                        {"kelvin": round(1e6 / value)}
-                        if track == COLOR
-                        else max(1.0, round(value, 1))
-                    ),
-                },
-            },
         )
-    return keyframes
-
-
-@websocket_api.websocket_command(
-    {
-        vol.Required("type"): "adaptive_lighting/timeline/points",
-        **_DRAFT,
-        vol.Required("track"): vol.In(TRACKS),
-    },
-)
-@websocket_api.require_admin
-@callback
-def ws_points(
-    hass: HomeAssistant,
-    connection: websocket_api.ActiveConnection,
-    msg: dict[str, Any],
-) -> None:
-    """Turn a track that follows one sun curve all day into own points.
-
-    Also tells how far they are from the curve, on this day and in the year.
-    """
-    track = msg["track"]
-    try:
-        switch, engine, timeline, date = _draft_engine(hass, msg)
-        options = [engine.curve_options(timeline, track, k) for k in timeline[track]]
-        if len(options) != 1 or options[0] is None:
-            error = "this track is not just a sun curve"
-            raise vol.Invalid(error)  # noqa: TRY301
-        curve = switch._curve(options[0])
-        night = next(
-            (m for m in curve_moments(curve, track, date) if m.kind == "scene"),
-            None,
-        )
-        scenes = timeline[SCENES]
-        changed = {**timeline, track: _own_points(switch, curve, track, date)}
-        if night is not None and not scenes and curve.scene is not None:
-            # The night stays a scene for both, a point of its own.
-            minutes = min(100, round(curve.scene_transition / 60))
-            sunset = _sun_minutes(curve.settings, date)[1]
-            scenes = [
-                {
-                    "id": "night",
-                    "name": "Night",
-                    "anchor": {
-                        "type": "point",
-                        "track": track,
-                        "id": "sunset",
-                        "offset": round(night.minute) - sunset + minutes,
-                    },
-                    "transition": {"type": "fade", "minutes": minutes},
-                    "look": {"type": "scene", "entity_id": curve.scene},
-                },
-            ]
-        changed[SCENES] = scenes
-        profile = PROFILE_SCHEMA({"timelines": [{**changed, "days": list(range(7))}]})
     except vol.Invalid as err:
         connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(err))
         return
-    own = switch.create_timeline_engine(profile)
-
-    def difference(day: datetime.date, step: int = 10) -> float:
-        worst = 0.0
-        for minute in range(0, LAST_MINUTE, step):
-            moment = engine.moment(day, minute)
-            before, after = engine.position(moment), own.position(moment)
-            if before.scene is not None or after.scene is not None:
-                continue
-            a, b = before.value(), after.value()
-            if track == BRIGHTNESS:
-                worst = max(worst, abs(a.brightness - b.brightness))
-            elif a.kelvin and b.kelvin:
-                worst = max(worst, abs(a.kelvin - b.kelvin))
-        return round(worst, 1)
-
     connection.send_result(
         msg["id"],
-        {
-            "keyframes": profile["timelines"][0][track],
-            "scenes": profile["timelines"][0][SCENES],
-            "difference": (today := difference(date)),
-            "difference_year": max(
-                today,
-                *(
-                    difference(datetime.date(date.year, month, 21), 30)
-                    for month in range(1, 13)
-                ),
-            ),
-        },
+        {"profile": profile, "differences": switch.points_differ()},
     )
 
 

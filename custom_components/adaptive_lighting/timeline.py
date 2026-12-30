@@ -1,15 +1,16 @@
-"""Keyframe timelines: the brightness and color of a profile through the day.
+"""Timelines: the brightness and color of a profile through the day.
 
-A timeline has two tracks: one for the brightness and one for the color. Each is
-an ordered list of keyframes. A keyframe is anchored to the clock, to the sun or to
-another point (a keyframe, or a moment of a sun curve) of the same day. It says what the lights show from then on: a value (optionally different per light) or
-the sun curve, Adaptive Lighting's own calculation, which goes on until the next
-keyframe. It also says how the lights get there: gradually from the previous
-keyframe ("blend"), or in the last minutes before it ("fade").
+A timeline has two independent lists of points, one for the brightness and one for
+the color, and a list of scenes. A point has a value and a time, which is based on the
+clock, on the sun or on another point. Its line says how the lights get there: all the
+way from the point before it, or in the last minutes before its own time.
 
-A scene or script sets both, so it is a keyframe in both tracks. The lights are in
-the scene until one of the tracks has its next keyframe; the other track then keeps
-what the scene showed until its own next keyframe.
+A line can also start from the value of an earlier point. The points in between are
+then steps on the way: the lights stay at a step until the line has passed its value.
+That is how an evening level goes together with the dimming for the night.
+
+A scene or script has the lights from its start until its end. The points go on below
+it, so the lights continue with them when it ends.
 
 This module only calculates. It has no knowledge of entities or service calls;
 `switch.py` uses the result in place of the sun-based settings.
@@ -18,45 +19,44 @@ This module only calculates. It has no knowledge of entities or service calls;
 from __future__ import annotations
 
 import datetime
-from dataclasses import dataclass, field, replace
+import functools
+import math
+from dataclasses import dataclass, field
 from datetime import timedelta
-from functools import cached_property
-from itertools import pairwise
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import astral.sun
 from homeassistant.util.color import color_temperature_to_rgb
 
-from .color_and_brightness import scaled_tanh
-from .const import (
-    CONF_BRIGHTNESS_MODE_TIME_DARK,
-    CONF_EVENING_DURATION,
-    CONF_EVENING_OFFSET,
-)
+from .color_and_brightness import lerp_color_hsv, scaled_tanh
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Iterator
 
     from astral import Observer
-
-    from .color_and_brightness import SunLightSettings
 
 BRIGHTNESS = "brightness"
 COLOR = "color"
 TRACKS = (BRIGHTNESS, COLOR)
-SCENES = "scenes"  # The keyframes that are in both tracks.
+SCENES = "scenes"
 
 SELECT_AUTOMATIC = "Automatic"
 SELECT_SUN = "Sun curve"
 
-SUN_EVENTS = ("dawn", "sunrise", "noon", "sunset", "dusk", "rising", "setting")
-EASINGS = ("linear", "ease_in", "ease_out", "ease_in_out", "tanh")
+SUN_EVENTS = (
+    "dawn",
+    "sunrise",
+    "noon",
+    "sunset",
+    "dusk",
+    "midnight",
+    "rising",
+    "setting",
+)
+SHAPES = ("linear", "smooth", "ease_in", "ease_out", "ease_in_out")
 
 DAY_MINUTES = 24 * 60
 LAST_MINUTE = DAY_MINUTES - 1
-# A scene or the sun curve can't be blended out of gradually from the moment it
-# starts: it would never be shown. Such a blend takes at most this long.
-MAX_BLEND_OUT = 30
 _YEAR_SAMPLE_DAYS = 5
 # Used where the sun event doesn't occur on any day of the year.
 _FALLBACK_MINUTES = {
@@ -67,20 +67,13 @@ _FALLBACK_MINUTES = {
     "sunset": 18 * 60,
     "setting": 18 * 60,
     "dusk": 18 * 60 + 30,
+    "midnight": 0,
 }
-CURVE_MOMENTS = (
-    "sunrise",
-    "bright",
-    "noon",
-    "evening",
-    "evening_full",
-    "dimming",
-    "sunset",
-    "dimmed",
-    "scene",
-)
+# The smooth shape has 5 % to go at both ends of its line, and goes on after it.
+_STEEPNESS = 2 * math.atanh(0.9)
 
 type RGB = tuple[int, int, int]
+type Value = float | tuple[float, float, float]  # Percent or kelvin, or RGB.
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,204 +85,72 @@ class LightValue:
     rgb: RGB
 
 
-class Curve(NamedTuple):
-    """The sun curve with the options of a keyframe."""
-
-    settings: SunLightSettings
-    scene: str | None  # Owns the lights in the `transition_until_sleep` phase.
-    scene_transition: float
-
-
-type SceneValues = Callable[[str, str | None], LightValue | None]
-type Options = dict[str, Any]
-type Curves = Callable[[Options], Curve]
-
-
 def kelvin_to_rgb(kelvin: float) -> RGB:
     """Convert a color temperature to a rounded RGB color."""
     r, g, b = color_temperature_to_rgb(kelvin)
     return round(r), round(g), round(b)
 
 
-# What a keyframe of one track leaves to the other one.
-_BLANK = LightValue(100.0, 2700, kelvin_to_rgb(2700))
+@functools.lru_cache(maxsize=256)
+def closest_kelvin(rgb: RGB) -> int:
+    """Return the color temperature that looks most like a color."""
+    highest = max(*rgb, 1)
+    color = [channel * 255 / highest for channel in rgb]
+    return min(
+        range(1000, 10001, 100),
+        key=lambda kelvin: sum(
+            (a - b) ** 2 for a, b in zip(color, kelvin_to_rgb(kelvin), strict=True)
+        ),
+    )
 
 
-def track_value(track: str, value: Any) -> LightValue:
-    """Create a `LightValue` from the stored value of one track."""
+def stored_value(track: str, value: Any) -> Value:
+    """Get the number or RGB color of a stored value of a track."""
     if track == BRIGHTNESS:
-        return replace(_BLANK, brightness=float(value))
+        return float(value)
     if (kelvin := value.get("kelvin")) is not None:
-        return replace(_BLANK, kelvin=kelvin, rgb=kelvin_to_rgb(kelvin))
-    return replace(_BLANK, kelvin=None, rgb=tuple(value["rgb"]))
+        return float(kelvin)
+    return tuple(value["rgb"])
 
 
-def ease(fraction: float, easing: str) -> float:
+def ease(fraction: float, shape: str) -> float:
     """Shape a 0-1 progress."""
     x = max(0.0, min(1.0, fraction))
-    if easing == "ease_in":
+    if shape == "ease_in":
         return x * x
-    if easing == "ease_out":
+    if shape == "ease_out":
         return 1 - (1 - x) ** 2
-    if easing == "ease_in_out":
+    if shape == "ease_in_out":
         return x * x * (3 - 2 * x)
-    if easing == "tanh":
-        # The shape of `brightness_mode: tanh`, which goes from 5 % to 95 % of its
-        # range in the ramp, stretched to start at 0 and end at 1.
+    if shape == "smooth":
+        # Stretched to start at 0 and end at 1.
         y = scaled_tanh(x, x1=0, x2=1, y1=0.05, y2=0.95, y_min=0, y_max=1)
-        return round(max(0.0, min(1.0, (y - 0.05) / 0.9)), 9)
+        return max(0.0, min(1.0, (y - 0.05) / 0.9))
     return x
 
 
-def _mix_rgb(start: RGB, end: RGB, x: float) -> RGB:
-    """Mix two colors in linear light, at full value (brightness is separate)."""
-    mixed = [
-        (1 - x) * (a / 255) ** 2.2 + x * (b / 255) ** 2.2
-        for a, b in zip(start, end, strict=True)
-    ]
-    peak = max(mixed) or 1.0
-    r, g, b = (round(255 * (value / peak) ** (1 / 2.2)) for value in mixed)
-    return r, g, b
-
-
-def mix(start: LightValue, end: LightValue, x: float) -> LightValue:
-    """Interpolate between two values; color temperatures in mired."""
+def mix(start: Value, end: Value, x: float) -> Value:
+    """Interpolate between two values."""
     if x <= 0 or start == end:
         return start
     if x >= 1:
         return end
-    brightness = start.brightness + (end.brightness - start.brightness) * x
-    if start.kelvin is not None and end.kelvin is not None:
-        mired = 1e6 / start.kelvin + (1e6 / end.kelvin - 1e6 / start.kelvin) * x
-        kelvin = round(1e6 / mired)
-        return LightValue(brightness, kelvin, kelvin_to_rgb(kelvin))
-    return LightValue(brightness, None, _mix_rgb(start.rgb, end.rgb, x))
+    if isinstance(start, float) and isinstance(end, float):
+        return start + (end - start) * x
+    colors = [
+        color_temperature_to_rgb(value) if isinstance(value, float) else value
+        for value in (start, end)
+    ]
+    return lerp_color_hsv(colors[0], colors[1], x)
 
 
-@dataclass(frozen=True, slots=True)
-class CurveMoment:
-    """A moment of a sun curve, and the options that a change of it changes."""
-
-    kind: str
-    minute: float  # Of the day.
-    # Moving it by a minute changes `option` by `step` seconds; None: impossible.
-    option: str | None = None
-    value: float | str | None = None
-    step: int = 60
-    # The option that sets the level at this moment, if there is one.
-    level: str | None = None
-
-
-def curve_moments(  # noqa: PLR0912, PLR0915
-    curve: Curve,
-    track: str,
-    date: datetime.date,
-) -> list[CurveMoment]:
-    """Describe the moments of the sun curve of a track on a date."""
-    settings, tz = curve.settings, curve.settings.timezone
-    is_color = track == COLOR
-    prefix = "color_temp_mode" if is_color else "brightness_mode"
-    lowest = "min_color_temp" if is_color else "min_brightness"
-    highest = "max_color_temp" if is_color else "max_brightness"
-    evening = "evening_color_temp" if is_color else "evening_brightness"
-    evening_value = getattr(settings, f"_{evening}")
-    moments: list[CurveMoment] = []
-
-    def add(
-        kind: str,
-        at: datetime.datetime,
-        option: str | None = None,
-        step: int = 60,
-        level: str | None = None,
-    ) -> None:
-        local = at.astimezone(tz)
-        if local.date() != date:
-            return
-        value = getattr(settings, option) if option else None
-        if isinstance(value, timedelta):
-            value = value.total_seconds()
-        elif isinstance(value, datetime.time):
-            value = str(value)
-        minute = round(local.hour * 60 + local.minute + local.second / 60, 1)
-        moments.append(CurveMoment(kind, minute, option, value, step, level))
-
-    def option_of(event: str, at: datetime.datetime) -> str:
-        for option in (f"{event}_time", f"min_{event}_time", f"max_{event}_time"):
-            time = getattr(settings, option)
-            if time is not None and at == settings.sun._replace_time(date, time):
-                return option
-        return f"{event}_offset"
-
-    sunrise, sunset = settings.sun.sunrise(date), settings.sun.sunset(date)
-    mode = getattr(settings, prefix)
-    dark = getattr(settings, f"{prefix}_time_dark")
-    light = getattr(settings, f"{prefix}_time_light")
-    # When the evening is in force, it decides the level instead of the highest.
-    evening_start = evening_end = None
-    if evening_value is not None:
-        try:
-            real = astral.sun.sunset(settings.astral_observer, date, tzinfo=tz)
-        except ValueError:  # No sunset on this day.
-            pass
-        else:
-            evening_start = max(real + settings.evening_offset, sunrise)
-            evening_end = evening_start + settings.evening_duration
-
-    def level_at(at: datetime.datetime, usual: str | None) -> str | None:
-        if evening_end is not None and evening_end <= at:
-            return evening
-        return usual
-
-    night = settings.adapt_until_sleep and curve.scene is not None
-    night_at = sunset
-    if settings.transition_until_sleep_after_ramp:
-        night_at += settings.brightness_mode_time_dark
-    if mode == "default":
-        # By day the brightness is at its highest, the color at its lowest.
-        sun_level = lowest if is_color else highest
-        add("sunrise", sunrise, option_of("sunrise", sunrise), level=sun_level)
-        if is_color:
-            add("noon", sunrise + (sunset - sunrise) / 2, level=highest)
-    else:
-        sun_level = None
-        add("sunrise", sunrise, option_of("sunrise", sunrise))
-        option = f"{prefix}_time_light"
-        add("bright", sunrise + light, option, level=highest)
-        add("dimming", sunset - light, option, -60, level_at(sunset - light, highest))
-        if not night or night_at > sunset + dark:
-            add("dimmed", sunset + dark, f"{prefix}_time_dark", level=lowest)
-    if not (night and night_at == sunset):
-        add(
-            "sunset",
-            sunset,
-            option_of("sunset", sunset),
-            level=None if sun_level is None else level_at(sunset, sun_level),
-        )
-    if night:
-        option = option_of("sunset", sunset)
-        if settings.transition_until_sleep_after_ramp:
-            # The dimming of the brightness decides this, also for the color.
-            option = None if is_color else CONF_BRIGHTNESS_MODE_TIME_DARK
-        add("scene", night_at, option)
-    if evening_start is not None and evening_end is not None:
-        if evening_end > evening_start:
-            level = None if is_color else highest
-            add("evening", evening_start, CONF_EVENING_OFFSET, level=level)
-            add("evening_full", evening_end, CONF_EVENING_DURATION, level=evening)
-        else:
-            add("evening", evening_start, CONF_EVENING_OFFSET, level=evening)
-    return sorted(moments, key=lambda moment: moment.minute)
-
-
-def find_keyframe(
+def find_point(
     timeline: dict[str, Any],
-    anchor: dict[str, Any],
+    track: str,
+    point_id: str,
 ) -> dict[str, Any] | None:
-    """Find the keyframe that a keyframe with this anchor depends on."""
-    return next(
-        (k for k in timeline[anchor["track"]] if k["id"] == anchor["id"]),
-        None,
-    )
+    """Find a point or scene of a timeline."""
+    return next((p for p in timeline[track] if p["id"] == point_id), None)
 
 
 class SunTimes:
@@ -326,7 +187,12 @@ class SunTimes:
         except ValueError:
             return None  # E.g. no sunset on this day.
         time = time.astimezone(self.tz)
-        return time.hour * 60 + time.minute + time.second / 60
+        if event == "midnight":
+            # The one at the start of the day, which can be before 0:00.
+            start = datetime.datetime.combine(date, datetime.time(), self.tz)
+            minute = (time - start).total_seconds() / 60
+            return (minute + DAY_MINUTES / 2) % DAY_MINUTES - DAY_MINUTES / 2
+        return time.hour * 60 + time.minute + time.second / 60 + time.microsecond / 60e6
 
     def _on_day(
         self,
@@ -374,226 +240,107 @@ class SunTimes:
         return self._ranges[key]
 
 
-@dataclass(frozen=True, slots=True)
-class Occurrence:
-    """A keyframe of a track on a certain day."""
+class Timing(NamedTuple):
+    """When a point is, and what decided that."""
 
-    track: str
-    keyframe: dict[str, Any]
-    timeline_name: str
-    at: datetime.datetime
-    curve: Options | None = None  # The options of the sun curve, if it follows it.
-
-    @property
-    def scene(self) -> str | None:
-        """The scene or script of this keyframe, if it has one."""
-        look = self.keyframe["look"]
-        return look["entity_id"] if look["type"] == "scene" else None
-
-    @property
-    def lights(self) -> dict[str, Any]:
-        """The lights with their own value."""
-        return self.keyframe["look"].get("lights", {})
-
-    def value(self, light: str | None) -> LightValue:
-        """What the light (None: any light without its own value) shows."""
-        value = self.lights.get(light, self.keyframe["look"][self.track])
-        return track_value(self.track, value)
-
-    def continues(self, previous: Occurrence) -> bool:
-        """Whether this keyframe goes on with the same sun curve."""
-        return self.curve is not None and self.curve == previous.curve
+    at: float  # Timestamp.
+    natural: float  # Without the limits.
+    held: str | None  # The limit in force: "earliest" or "latest".
 
 
-@dataclass(frozen=True)
-class TrackPosition:
-    """Where one track is at a certain moment."""
+@dataclass(slots=True)
+class _Line:
+    """A point on a certain day, with the line toward it."""
 
-    previous: Occurrence
-    next: Occurrence
-    start: datetime.datetime  # When the change toward `next` starts.
-    fraction: float  # Eased progress of that change, 0-1; -1 before it.
-    moment: datetime.datetime
-    before_scene: Occurrence | None  # The last keyframe that isn't a scene.
-    scene_values: SceneValues | None = None
-    curves: Curves | None = None
-    # The calculated curves at this moment, which are often the same for both tracks.
-    calculated: dict[Any, tuple[str | None, LightValue]] = field(default_factory=dict)
+    at: float
+    start: float
+    begin: float  # From here on the line counts; before `start` if it is smooth.
+    value: Value
+    shape: str
+    minutes: float | None
+    point: dict[str, Any]
+    date: datetime.date
+    steps: list[_Line] = field(default_factory=list)
+    falling: bool = True  # Where a line with steps goes to.
 
-    def _on_curve(self, options: Options) -> tuple[str | None, LightValue]:
-        """The scene that owns the lights and the values of a sun curve now."""
-        key = tuple(sorted(options.items()))
-        if key in self.calculated:
-            return self.calculated[key]
-        assert self.curves is not None
-        curve = self.curves(options)
-        values = curve.settings.brightness_and_color(self.moment, is_sleep=False)
-        self.calculated[key] = (
-            curve.scene if values["in_sleep_transition"] else None,
-            LightValue(
-                values["brightness_pct"],
-                None if values["force_rgb_color"] else values["color_temp_kelvin"],
-                values["rgb_color"],
-            ),
-        )
-        return self.calculated[key]
+    def _smooth(self, x: float) -> float:
+        return 0.5 * (math.tanh(_STEEPNESS * (x - 0.5)) + 1)
 
-    @cached_property
-    def _previous_curve(self) -> tuple[str | None, LightValue] | None:
-        curve = self.previous.curve
-        return None if curve is None else self._on_curve(curve)
+    def progress(self, now: float) -> float:
+        """How far the lights are toward this point, 0-1."""
+        if now < self.begin:
+            return 0.0
+        length = self.at - self.start
+        if length <= 0:
+            return 1.0 if now >= self.at else 0.0
+        x = (now - self.start) / length
+        if self.shape == "smooth" and self.minutes is not None:
+            # It doesn't jump where it begins, also when there is little time for it.
+            before = self._smooth((self.begin - self.start) / length)
+            return (self._smooth(x) - before) / (1 - before)
+        return ease(x, self.shape)
 
-    @cached_property
-    def _next_curve(self) -> tuple[str | None, LightValue] | None:
-        curve = self.next.curve
-        return None if curve is None else self._on_curve(curve)
+    def moving(self, now: float) -> bool:
+        """Whether the lights are on the line, not counting what is left after it."""
+        return self.start < now < self.at
 
-    @cached_property
-    def changing(self) -> bool:
-        """Whether the track is changing toward the next keyframe.
 
-        It can't change gradually toward a sun curve while its scene owns the
-        lights: that scene starts, with its own transition, at the keyframe.
-        """
-        if self.fraction < 0:
-            return False
-        return self._next_curve is None or self._next_curve[0] is None
+class ActiveScene(NamedTuple):
+    """A scene that has the lights."""
 
-    @property
-    def gradual(self) -> bool:
-        """Whether the value is changing toward the value of the next keyframe."""
-        return self.changing and self.next.scene is None
-
-    @property
-    def curve(self) -> Options | None:
-        """The options of the sun curve, while the track just follows it."""
-        return None if self.changing else self.previous.curve
-
-    @property
-    def scene(self) -> str | None:
-        """The scene or script that this track is in."""
-        if self.changing:
-            return self.next.scene
-        if self._previous_curve is not None:
-            return self._previous_curve[0]
-        return self.previous.scene
-
-    @property
-    def differs_per_light(self) -> bool:
-        """Whether lights can get different values."""
-        return any(
-            occurrence.scene is not None
-            or occurrence.lights
-            or (occurrence.curve is not None and self._on_curve(occurrence.curve)[0])
-            for occurrence in (self.previous, self.next)
-        )
-
-    def _start_value(self, light: str | None) -> LightValue | None:
-        """What the light showed before the change; None if that is unknown."""
-        value = None
-        if self._previous_curve is not None:
-            scene, value = self._previous_curve
-        elif (scene := self.previous.scene) is None:
-            return self.previous.value(light)
-        if scene is not None and self.scene_values is not None:
-            return self.scene_values(scene, light) or value
-        return value
-
-    def value(self, light: str | None = None) -> LightValue:
-        """What the light shows, of which only the part of this track counts."""
-        start = self._start_value(light)
-        if self.gradual:
-            end = self._next_curve[1] if self._next_curve else self.next.value(light)
-            return end if start is None else mix(start, end, self.fraction)
-        if start is not None:
-            return start
-        # The other track has left the scene, which doesn't say what it shows.
-        if (before := self.before_scene) is not None and before.curve is None:
-            return before.value(light)
-        if self.curves is None:
-            return _BLANK
-        return self._on_curve({} if before is None else before.curve or {})[1]
+    entity_id: str
+    transition: float  # Seconds.
+    item: dict[str, Any]
 
 
 @dataclass(frozen=True)
 class Position:
     """Where a timeline is at a certain moment."""
 
-    brightness: TrackPosition
-    color: TrackPosition
+    engine: TimelineEngine
+    moment: datetime.datetime
+    timeline_name: str
+    active: ActiveScene | None
 
     @property
-    def tracks(self) -> tuple[TrackPosition, TrackPosition]:
-        """Both tracks."""
-        return self.brightness, self.color
-
-    @property
-    def moment(self) -> datetime.datetime:
-        """The moment itself."""
-        return self.brightness.moment
-
-    @property
-    def timeline_name(self) -> str:
-        """The timeline that determines the look: the next one once it starts."""
-        track = self.brightness
-        current = track.next if track.changing and track.next.scene else track.previous
-        return current.timeline_name
-
-    @cached_property
     def scene(self) -> str | None:
-        """The scene or script that owns the lights now: both tracks are in it."""
-        scene = self.brightness.scene
-        return scene if scene is not None and scene == self.color.scene else None
-
-    @cached_property
-    def curve(self) -> tuple[Options, Options] | None:
-        """The options of the sun curves, while both tracks just follow one."""
-        brightness, color = self.brightness.curve, self.color.curve
-        if (
-            brightness is None
-            or color is None
-            or self.brightness.scene != self.color.scene
-        ):
-            return None
-        return brightness, color
+        """The scene or script that has the lights now."""
+        return self.active.entity_id if self.active else None
 
     @property
-    def scene_at(self) -> datetime.datetime | None:
-        """When the scene that is starting has to be complete."""
-        return max((t.next.at for t in self.tracks if t.changing), default=None)
+    def scene_transition(self) -> float:
+        """The transition of that scene in seconds."""
+        return self.active.transition if self.active else 0.0
 
     @property
     def differs_per_light(self) -> bool:
         """Whether lights can get different values."""
-        return self.curve is None and any(t.differs_per_light for t in self.tracks)
+        return self.scene is not None or self.engine.has_light_values(self.moment)
 
     def value(self, light: str | None = None) -> LightValue:
-        """What the light shows; not to be used while a scene owns the lights."""
-        return replace(
-            self.color.value(light),
-            brightness=self.brightness.value(light).brightness,
-        )
+        """What the light shows, apart from a scene."""
+        now = self.moment.timestamp()
+        brightness = self.engine.track_value(BRIGHTNESS, now, light)
+        color = self.engine.track_value(COLOR, now, light)
+        assert isinstance(brightness, float)
+        if isinstance(color, float):
+            kelvin = round(color)
+            return LightValue(brightness, kelvin, kelvin_to_rgb(kelvin))
+        r, g, b = color
+        return LightValue(brightness, None, (round(r), round(g), round(b)))
 
 
 class TimelineEngine:
     """Evaluates the timelines of one profile."""
 
-    def __init__(
-        self,
-        profile: dict[str, Any],
-        sun: SunTimes,
-        scene_values: SceneValues | None = None,
-        curves: Curves | None = None,
-    ) -> None:
+    def __init__(self, profile: dict[str, Any], sun: SunTimes) -> None:
         """Initialize with a validated profile."""
         self.sun = sun
         self.timelines: list[dict[str, Any]] = profile["timelines"]
         self.selection: str = profile["selection"]
-        self._scene_values = scene_values
-        self._curves = curves
         self._forced: dict[datetime.date, str] = {}
-        self._days: dict[tuple[str, datetime.date], list[Occurrence]] = {}
-        self._moments: dict[tuple[str, str, str, str, datetime.date], float] = {}
+        self._lines: dict[tuple[str, datetime.date, str | None], list[_Line]] = {}
+        self._scenes: dict[datetime.date, list[tuple[float, float, ActiveScene]]] = {}
 
     @property
     def enabled(self) -> bool:
@@ -603,7 +350,8 @@ class TimelineEngine:
     def show_on(self, date: datetime.date, timeline_id: str) -> None:
         """Use a timeline on a day, whatever its weekdays (for the editor)."""
         self._forced[date] = timeline_id
-        self._days.clear()
+        self._lines.clear()
+        self._scenes.clear()
 
     def timeline_on(self, date: datetime.date) -> dict[str, Any]:
         """Return the timeline of a day."""
@@ -617,271 +365,346 @@ class TimelineEngine:
             self.timelines[0],
         )
 
-    def _shift(
-        self,
-        anchor: dict[str, Any],
-        minute: float,
-        year: int,
-    ) -> float:
-        """Apply how closely the sun is followed, the offset and the limits."""
-        low, high = self.sun.year_range(anchor["event"], anchor["elevation"], year)
-        middle = (low + high) / 2
-        minute = middle + (minute - middle) * anchor["follow"] / 100
-        minute += anchor["offset"]
-        if anchor["earliest"] is not None:
-            minute = max(minute, anchor["earliest"])
-        if anchor["latest"] is not None:
-            minute = min(minute, anchor["latest"])
-        return max(0.0, min(float(LAST_MINUTE), minute))
-
-    def _moment_minute(
-        self,
-        timeline: dict[str, Any],
-        track: str,
-        keyframe: dict[str, Any],
-        kind: str,
-        date: datetime.date,
-    ) -> float:
-        """Minute of a moment of a sun curve, or on the nearest day that has it."""
-        key = (timeline["id"], track, keyframe["id"], kind, date)
-        if key not in self._moments:
-            options = self.curve_options(timeline, track, keyframe)
-            assert options is not None
-            assert self._curves is not None
-            curve = self._curves(options)
-            found = (
-                moment.minute
-                for days in range(10)
-                for sign in (-1, 1)
-                for moment in curve_moments(
-                    curve,
-                    track,
-                    date + timedelta(days=sign * days),
-                )
-                if moment.kind == kind
-            )
-            if len(self._moments) > 5000:
-                self._moments.clear()
-            self._moments[key] = next(found, 12 * 60)
-        return self._moments[key]
-
-    def minute_on(
-        self,
-        timeline: dict[str, Any],
-        keyframe: dict[str, Any],
-        date: datetime.date,
-    ) -> float:
-        """Minute of the day of a keyframe, regardless of its neighbours."""
-        anchor = keyframe["anchor"]
-        if anchor["type"] == "clock":
-            return float(anchor["minute"])
-        if anchor["type"] == "sun":
-            minute = self.sun.minute(anchor["event"], anchor["elevation"], date)
-            return self._shift(anchor, minute, date.year)
-        track, other = anchor["track"], find_keyframe(timeline, anchor)
-        assert other is not None
-        if anchor["moment"] is None:
-            minute = self.minute_on(timeline, other, date)
-        else:
-            minute = self._moment_minute(
-                timeline,
-                track,
-                other,
-                anchor["moment"],
-                date,
-            )
-        # A point stays on the day of the point that it depends on.
-        return max(0.0, min(float(LAST_MINUTE), minute + anchor["offset"]))
-
-    def span(
-        self,
-        timeline: dict[str, Any],
-        keyframe: dict[str, Any],
-        year: int,
-    ) -> tuple[float, float]:
-        """Earliest and latest minute of a keyframe in a year."""
-        anchor = keyframe["anchor"]
-        if anchor["type"] == "clock":
-            return float(anchor["minute"]), float(anchor["minute"])
-        if anchor["type"] == "sun":
-            low, high = self.sun.year_range(anchor["event"], anchor["elevation"], year)
-            return self._shift(anchor, low, year), self._shift(anchor, high, year)
-        minutes = [
-            self.minute_on(timeline, keyframe, datetime.date(year, month, 21))
-            for month in range(1, 13)
-        ]
-        return min(minutes), max(minutes)
-
-    def ordered(
-        self,
-        timeline: dict[str, Any],
-        track: str,
-        year: int,
-    ) -> list[dict[str, Any]]:
-        """Keyframes and scenes of a track in the order they have the whole year."""
-        return sorted(
-            [*timeline[track], *timeline[SCENES]],
-            key=lambda keyframe: sum(self.span(timeline, keyframe, year)),
-        )
-
-    def minutes(
-        self,
-        timeline: dict[str, Any],
-        track: str,
-        date: datetime.date,
-    ) -> list[tuple[dict[str, Any], float]]:
-        """Keyframes of a track with their time on a day, always in the same order.
-
-        A sun keyframe that would cross its neighbour on this day stays a minute
-        away from it.
-        """
-        keyframes = self.ordered(timeline, track, date.year)
-        minutes = [self.minute_on(timeline, keyframe, date) for keyframe in keyframes]
-        for i in range(1, len(minutes)):
-            minutes[i] = max(minutes[i], minutes[i - 1] + 1)
-        limit = float(LAST_MINUTE)
-        for i in reversed(range(len(minutes))):
-            minutes[i] = min(minutes[i], limit)
-            limit = minutes[i] - 1
-        return list(zip(keyframes, minutes, strict=True))
+    # --- Times
 
     def moment(self, date: datetime.date, minute: float) -> datetime.datetime:
-        """Convert a local minute of a day to UTC."""
-        whole = int(minute)
-        time = datetime.time(
-            whole // 60,
-            whole % 60,
-            min(59, round((minute - whole) * 60)),
+        """Convert a local minute of a day, or of a day next to it, to UTC."""
+        local = datetime.datetime.combine(date, datetime.time()) + timedelta(
+            minutes=minute,
         )
-        local = datetime.datetime.combine(date, time, tzinfo=self.sun.tz)
-        return local.astimezone(datetime.UTC)
+        return local.replace(tzinfo=self.sun.tz).astimezone(datetime.UTC)
 
-    @staticmethod
-    def curve_options(
+    def _stamp(self, date: datetime.date, minute: float) -> float:
+        return self.moment(date, minute).timestamp()
+
+    def minute(self, date: datetime.date, at: float) -> float:
+        """Convert a timestamp to a local minute, relative to a day."""
+        local = datetime.datetime.fromtimestamp(at, self.sun.tz).replace(tzinfo=None)
+        midnight = datetime.datetime.combine(date, datetime.time())
+        return (local - midnight).total_seconds() / 60
+
+    def timing(
+        self,
         timeline: dict[str, Any],
         track: str,
-        keyframe: dict[str, Any],
-    ) -> Options | None:
-        """Get all options of the sun curve of a keyframe, if it follows it."""
-        look = keyframe["look"]
-        if look["type"] != "sun":
-            return None
-        options = {**timeline["sun"], **look["settings"]}
-        if track == COLOR:
-            # The night can start when the brightness has finished dimming.
-            curves = [k for k in timeline[BRIGHTNESS] if k["look"]["type"] == "sun"]
-            curves.sort(key=lambda k: k["id"] != keyframe["id"])
-            for curve in curves[:1]:
-                settings = curve["look"]["settings"]
-                if CONF_BRIGHTNESS_MODE_TIME_DARK in settings:
-                    options[CONF_BRIGHTNESS_MODE_TIME_DARK] = settings[
-                        CONF_BRIGHTNESS_MODE_TIME_DARK
-                    ]
-        return options
-
-    def day(self, track: str, date: datetime.date) -> list[Occurrence]:
-        """All keyframes of a track on a day."""
-        if (track, date) not in self._days:
-            if len(self._days) > 80:
-                self._days.clear()
-            timeline = self.timeline_on(date)
-            self._days[track, date] = [
-                Occurrence(
-                    track,
-                    keyframe,
-                    timeline["name"],
-                    self.moment(date, minute),
-                    self.curve_options(timeline, track, keyframe),
-                )
-                for keyframe, minute in self.minutes(timeline, track, date)
-            ]
-        return self._days[track, date]
-
-    @staticmethod
-    def _start(previous: Occurrence, following: Occurrence) -> datetime.datetime:
-        """When the lights start changing toward `following`."""
-        if following.continues(previous):
-            return following.at
-        transition = following.keyframe["transition"]
-        if transition["type"] == "blend" and following.scene is None:
-            if previous.scene is None and previous.curve is None:
-                return previous.at
-            minutes = MAX_BLEND_OUT
+        anchor: dict[str, Any],
+        date: datetime.date,
+    ) -> Timing:
+        """When something with this anchor is on a day, apart from its neighbours."""
+        kind = anchor["type"]
+        if kind == "clock":
+            at = self._stamp(date, anchor["minute"])
+            return Timing(at, at, None)
+        if kind == "sun":
+            event, elevation = anchor["event"], anchor["elevation"]
+            minute = self.sun.minute(event, elevation, date)
+            if anchor["follow"] != 100:
+                low, high = self.sun.year_range(event, elevation, date.year)
+                middle = (low + high) / 2
+                minute = middle + (minute - middle) * anchor["follow"] / 100
+            at = self._stamp(date, minute)
+        elif kind == "point":
+            other = find_point(timeline, anchor["track"], anchor["id"])
+            assert other is not None
+            at = self.timing(timeline, anchor["track"], other["anchor"], date).at
         else:
-            minutes = transition["minutes"]
-        return max(previous.at, following.at - timedelta(minutes=minutes))
+            at = self._halfway(timeline, track, anchor, date)
+        natural = at + anchor["offset"] * 60
+        at, held = natural, None
+        if anchor["earliest"] is not None:
+            limit = self._stamp(date, anchor["earliest"])
+            if at < limit:
+                at, held = limit, "earliest"
+        if anchor["latest"] is not None:
+            limit = self._stamp(date, anchor["latest"])
+            if at > limit:
+                at, held = limit, "latest"
+        return Timing(at, natural, held)
 
-    def _around(self, track: str, now: datetime.datetime) -> list[Occurrence]:
-        date = now.astimezone(self.sun.tz).date()
+    def _halfway(
+        self,
+        timeline: dict[str, Any],
+        track: str,
+        anchor: dict[str, Any],
+        date: datetime.date,
+    ) -> float:
+        """Halfway from one point to another, which can be on the next day."""
+        ids = [point["id"] for point in timeline[track]]
+        first, last = (find_point(timeline, track, i) for i in anchor["points"])
+        assert first is not None
+        assert last is not None
+        before = date
+        if ids.index(first["id"]) >= ids.index(last["id"]):
+            before = date - timedelta(days=1)
+        return (
+            self.timing(timeline, track, first["anchor"], before).at
+            + self.timing(timeline, track, last["anchor"], date).at
+        ) / 2
+
+    # --- Points
+
+    def _values(self, track: str, date: datetime.date, light: str | None) -> list[Any]:
+        timeline = self.timeline_on(date)
         return [
-            occurrence
-            for days in (-1, 0, 1)
-            for occurrence in self.day(track, date + timedelta(days=days))
+            (
+                point,
+                stored_value(track, point["lights"].get(light, point["value"])),
+                self.timing(timeline, track, point["anchor"], date).at,
+            )
+            for point in timeline[track]
         ]
 
-    def _track_position(
+    @staticmethod
+    def _steps(values: list[Any], index: int) -> int | None:
+        """Where the line toward a point starts, if it has steps on its way."""
+        origin = values[index][0]["line"]["from"]
+        if origin is None:
+            return None
+        first = next(
+            (i for i in range(index - 1) if values[i][0]["id"] == origin),
+            None,
+        )
+        if first is None:
+            return None
+        start, *steps, end = (value for _, value, _ in values[first : index + 1])
+        if not all(isinstance(value, float) for value in (start, *steps, end)):
+            return None
+        # A step that isn't on the way is a point like any other.
+        low, high = min(start, end), max(start, end)
+        return first if all(low <= value <= high for value in steps) else None
+
+    @staticmethod
+    def _line(
+        previous: float,
+        at: float,
+        value: Value,
+        point: dict[str, Any],
+        date: datetime.date,
+    ) -> _Line:
+        line = point["line"]
+        minutes, shape = line["minutes"], line["shape"]
+        start = begin = previous if minutes is None else at - minutes * 60
+        if minutes is not None and shape == "smooth":
+            begin = min(at, (previous + start) / 2)
+        elif start < previous:
+            start = begin = previous  # There is less time than it should take.
+        return _Line(at, start, begin, value, shape, minutes, point, date)
+
+    def lines(
         self,
         track: str,
-        now: datetime.datetime,
-        calculated: dict[Any, tuple[str | None, LightValue]],
-    ) -> TrackPosition:
-        occurrences = self._around(track, now)
-        index = max(i for i, item in enumerate(occurrences) if item.at <= now)
-        previous, following = occurrences[index], occurrences[index + 1]
-        start = self._start(previous, following)
-        if now < start:
-            progress = -1.0
-        else:
-            length = (following.at - start).total_seconds()
-            fraction = (now - start).total_seconds() / length if length else 1.0
-            progress = ease(fraction, following.keyframe["transition"]["easing"])
-        own = [item for item in occurrences[: index + 1] if item.scene is None]
-        return TrackPosition(
-            previous,
-            following,
-            start,
-            progress,
-            now,
-            own[-1] if own else None,
-            self._scene_values,
-            self._curves,
-            calculated,
+        date: datetime.date,
+        light: str | None = None,
+    ) -> list[_Line]:
+        """The points of a track around a day, each with the steps before it."""
+        if light is not None and not self._has_own_values(track, date, light):
+            light = None
+        key = (track, date, light)
+        if key in self._lines:
+            return self._lines[key]
+        lines: list[_Line] = []
+        for days in range(-2, 3):
+            day = date + timedelta(days=days)
+            values = self._values(track, day, light)
+            first_steps = {}
+            for index in range(len(values)):
+                if (first := self._steps(values, index)) is not None:
+                    first_steps[index] = first
+            steps = {
+                step: index
+                for index, first in first_steps.items()
+                for step in range(first + 1, index)
+            }
+            waiting: list[_Line] = []
+            for index, (point, value, at) in enumerate(values):
+                on_the_way = index in steps
+                before = waiting if on_the_way and waiting else lines
+                previous = before[-1].at if before else at - DAY_MINUTES * 60
+                line = self._line(previous, max(at, previous + 60), value, point, day)
+                if on_the_way:
+                    waiting.append(line)
+                else:
+                    line.steps, waiting = waiting, []
+                    if line.steps:
+                        line.falling = value <= lines[-1].value
+                    lines.append(line)
+        if len(self._lines) > 60:
+            self._lines.clear()
+        self._lines[key] = lines
+        return lines
+
+    def _has_own_values(self, track: str, date: datetime.date, light: str) -> bool:
+        return any(
+            light in point["lights"]
+            for days in range(-2, 3)
+            for point in self.timeline_on(date + timedelta(days=days))[track]
         )
+
+    def _date(self, now: float) -> datetime.date:
+        return datetime.datetime.fromtimestamp(now, self.sun.tz).date()
+
+    def track_value(self, track: str, now: float, light: str | None = None) -> Value:
+        """What a track shows at a moment."""
+        lines = self.lines(track, self._date(now), light)
+        current = max(
+            (i for i, line in enumerate(lines) if line.begin <= now),
+            default=0,
+        )
+        value = lines[0].value
+        for line in lines[1 : current + 1]:
+            value = mix(value, line.value, line.progress(now))
+        moving = lines[current].moving(now)
+        base = value
+        for line in lines[current : current + 2]:
+            for step in line.steps:
+                if step.begin <= now:
+                    moving = moving or step.moving(now)
+                    limit = min if line.falling else max
+                    value = mix(value, limit(step.value, base), step.progress(now))
+        if track == COLOR and isinstance(value, float) and moving:
+            value = 5.0 * round(value / 5)
+        return value
+
+    def has_light_values(self, moment: datetime.datetime) -> bool:
+        """Whether a light has a value of its own around this moment."""
+        date = self._date(moment.timestamp())
+        return any(
+            point["lights"]
+            for days in (-1, 0, 1)
+            for track in TRACKS
+            for point in self.timeline_on(date + timedelta(days=days))[track]
+        )
+
+    def day(self, track: str, date: datetime.date) -> list[_Line]:
+        """All points of a day in their order."""
+        return [
+            line
+            for main in self.lines(track, date)
+            for line in (*main.steps, main)
+            if line.date == date
+        ]
+
+    # --- Scenes
+
+    def scenes_on(
+        self,
+        date: datetime.date,
+    ) -> list[tuple[float, float, ActiveScene]]:
+        """Start and end of the scenes that start on a day."""
+        if date not in self._scenes:
+            timeline = self.timeline_on(date)
+            found = []
+            for item in timeline[SCENES]:
+                start = self.timing(timeline, SCENES, item["anchor"], date).at
+                end = self._end(timeline, item, date, start)
+                scene = ActiveScene(item["entity_id"], item["transition"] * 60, item)
+                found.append((start, end, scene))
+            if len(self._scenes) > 60:
+                self._scenes.clear()
+            self._scenes[date] = sorted(found, key=lambda scene: scene[0])
+        return self._scenes[date]
+
+    def _end(
+        self,
+        timeline: dict[str, Any],
+        item: dict[str, Any],
+        date: datetime.date,
+        start: float,
+    ) -> float:
+        if (anchor := item["end"]) is not None:
+            end = self.timing(timeline, SCENES, anchor, date).at
+            if end > start:
+                return end
+            tomorrow = date + timedelta(days=1)
+            following = self.timeline_on(tomorrow)
+            if anchor["type"] == "point" and not find_point(
+                following,
+                anchor["track"],
+                anchor["id"],
+            ):
+                return end + DAY_MINUTES * 60
+            return self.timing(following, SCENES, anchor, tomorrow).at
+        return min(
+            (
+                line.start
+                for track in TRACKS
+                for line in self.lines(track, date)
+                if line.start > start
+            ),
+            default=start + DAY_MINUTES * 60,
+        )
+
+    def scene_at(self, now: float) -> ActiveScene | None:
+        """The scene that has the lights: the last one that started."""
+        date = self._date(now)
+        return next(
+            (
+                scene
+                for days in (0, -1, -2)
+                for start, end, scene in reversed(
+                    self.scenes_on(date + timedelta(days=days)),
+                )
+                if start <= now < end
+            ),
+            None,
+        )
+
+    # --- Now
 
     def position(self, now: datetime.datetime) -> Position:
         """Return where the timeline is at a moment."""
-        calculated: dict[Any, tuple[str | None, LightValue]] = {}
-        return Position(
-            *(self._track_position(track, now, calculated) for track in TRACKS),
-        )
+        stamp = now.timestamp()
+        name = self.timeline_on(self._date(stamp))["name"]
+        return Position(self, now, name, self.scene_at(stamp))
+
+    def _all_lines(self, now: float) -> Iterator[_Line]:
+        for track in TRACKS:
+            for line in self.lines(track, self._date(now)):
+                yield from (*line.steps, line)
 
     def started_between(
         self,
         begin: datetime.datetime,
         end: datetime.datetime,
-    ) -> list[Occurrence]:
-        """Keyframes whose change starts after `begin` and not after `end`."""
+    ) -> list[dict[str, Any]]:
+        """Points and scenes that start after `begin` and not after `end`."""
+        first, last = begin.timestamp(), end.timestamp()
+        date = self._date(last)
         return [
-            following
-            for track in TRACKS
-            for previous, following in pairwise(self._around(track, end))
-            if begin < self._start(previous, following) <= end
+            line.point for line in self._all_lines(last) if first < line.start <= last
+        ] + [
+            scene.item
+            for days in (-1, 0)
+            for start, _, scene in self.scenes_on(date + timedelta(days=days))
+            if first < start <= last
         ]
 
     def next_boundary(self, now: datetime.datetime) -> datetime.datetime | None:
-        """Return when something starts or finishes changing.
+        """Return when something starts or finishes changing."""
+        stamp = now.timestamp()
+        date = self._date(stamp)
+        times = [
+            at for line in self._all_lines(stamp) for at in (line.start, line.at)
+        ] + [
+            at
+            for days in (-1, 0, 1)
+            for start, end, _ in self.scenes_on(date + timedelta(days=days))
+            for at in (start, end)
+        ]
+        following = min((at for at in times if at > stamp + 0.001), default=None)
+        if following is None:
+            return None
+        return datetime.datetime.fromtimestamp(following, datetime.UTC)
 
-        A keyframe that goes on with the same sun curve changes nothing. Returns
-        None if nothing changes until the end of tomorrow's timeline.
-        """
-        boundaries = []
-        for track in TRACKS:
-            for previous, following in pairwise(self._around(track, now)):
-                if following.at <= now or (
-                    following.continues(previous) and not following.keyframe["auto_on"]
-                ):
-                    continue
-                start = self._start(previous, following)
-                boundaries.append(start if now < start else following.at)
-                break
-        return min(boundaries, default=None)
+    def shortest_change(self, now: datetime.datetime) -> float | None:
+        """Length in seconds of the shortest line that the lights are on now."""
+        stamp = now.timestamp()
+        return min(
+            (
+                line.at - line.start
+                for line in self._all_lines(stamp)
+                # Also when called for the start itself.
+                if line.start - 0.01 <= stamp < line.at
+            ),
+            default=None,
+        )
