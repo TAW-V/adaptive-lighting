@@ -30,6 +30,7 @@ from homeassistant.helpers.state import async_reproduce_state
 from .const import DOMAIN
 from .switch import AdaptiveSwitch, _loaded_switches
 from .timeline import (
+    BRIGHTNESS,
     LAST_MINUTE,
     SCENES,
     SELECT_AUTOMATIC,
@@ -255,23 +256,52 @@ def ws_evaluate(
     points: dict[str, list[dict[str, Any]]] = {}
     for track in TRACKS:
         points[track] = []
-        for line in engine.day(track, date):
-            timing = engine.timing(timeline, track, line.point["anchor"], date)
-            at, start = engine.minute(date, line.at), engine.minute(date, line.start)
+        previous = 0.0
+        for stop in engine.day(track, date, light):
+            timing = engine.timing(timeline, track, stop.point["anchor"], date)
+            at = engine.minute(date, stop.at)
+            shown = round(stop.value) if isinstance(stop.value, float) else stop.value
             points[track].append(
                 {
-                    "id": line.point["id"],
+                    "id": stop.point["id"],
                     "minute": round(at, 1),
-                    "start": round(start, 1),
+                    # Also for a point that goes on from the one before it.
+                    "value": (
+                        shown
+                        if track == BRIGHTNESS
+                        else (
+                            {"kelvin": shown}
+                            if isinstance(shown, int)
+                            else {"rgb": shown}
+                        )
+                    ),
                     # Where it would be without its limits.
                     "natural": round(engine.minute(date, timing.natural), 1),
-                    # Why it isn't there.
-                    "held": "order" if line.at > timing.at + 1 else timing.held,
+                    "held": timing.held,
+                    # The point that comes first today, so this one isn't used.
+                    "left_out": stop.overtaken_by and stop.overtaken_by["id"],
                 },
             )
-            # More detail where the value changes, except on long straight parts.
-            step = max(3, int(at - start) // 16)
-            minutes |= {*range(int(start), int(at) + 1, step), int(at), int(at) + 1}
+            if stop.point["anchor"]["type"] == "between":
+                points[track][-1]["between"] = [
+                    round(engine.minute(date, moment), 1)
+                    for moment in engine.between(
+                        timeline,
+                        track,
+                        stop.point["anchor"],
+                        date,
+                    )
+                ]
+            if stop.overtaken_by is not None:
+                continue
+            # More detail where the value can change, except on long lines.
+            step = max(3, int(at - previous) // 20)
+            minutes |= {
+                *range(int(previous), int(at) + 1, step),
+                int(at),
+                int(at) + 1,
+            }
+            previous = at
     scenes = []
     for start, end, scene in engine.scenes_on(date):
         timing = engine.timing(timeline, SCENES, scene.item["anchor"], date)
@@ -351,7 +381,7 @@ def ws_import(
         return
     connection.send_result(
         msg["id"],
-        {"profile": profile, "differences": switch.points_differ()},
+        {"profile": profile},
     )
 
 

@@ -69,12 +69,16 @@ async def cancel_timers(hass):
 DATE = datetime.date(2026, 3, 2)
 DAY = timeline(
     [
-        point("morning", clock(8 * 60), 20, 0),
-        point("noon", clock(12 * 60), 60, 10),
+        point("night", clock(8 * 60 - 1)),
+        point("morning", clock(8 * 60), 20),
+        point("noon_starts", clock(710)),
+        point("noon", clock(12 * 60), 60),
     ],
     [
-        point("morning", clock(8 * 60), kelvin(2500), 0),
-        point("noon", clock(12 * 60), kelvin(3500), 10),
+        point("night", clock(8 * 60 - 1)),
+        point("morning", clock(8 * 60), kelvin(2500)),
+        point("noon_starts", clock(710)),
+        point("noon", clock(12 * 60), kelvin(3500)),
     ],
     [scene("evening", clock(21 * 60), clock(8 * 60), "scene.bedtime", transition=6)],
 )
@@ -298,7 +302,7 @@ async def test_scene_for_members_of_a_group(hass, freezer):
         hass,
         switch,
         timeline(
-            [point("a", clock(480), 50, 0)],
+            [point("a", clock(480), 50)],
             scenes=[scene("s", clock(1200), entity_id="scene.members")],
         ),
     )
@@ -380,9 +384,9 @@ async def test_auto_on(hass, freezer):
     """Only a point or scene with `auto_on` turns on lights that are off."""
     day = timeline(
         [
-            point("a", clock(480), 20, 0),
-            point("b", clock(600), 40, 0),
-            point("c", clock(720), 60, 0, auto_on=True),
+            point("a", clock(480), 20),
+            point("b", clock(600), 40),
+            point("c", clock(720), 60, auto_on=True),
         ],
         scenes=[scene("d", clock(1200), None, "scene.bedtime", auto_on=True)],
     )
@@ -402,7 +406,7 @@ async def test_auto_on(hass, freezer):
 
 
 async def test_missed_auto_on_is_not_caught_up(hass, freezer):
-    day = timeline([point("c", clock(720), 60, 0, auto_on=True)])
+    day = timeline([point("c", clock(720), 60, auto_on=True)])
     await setup_timeline(hass, freezer, day)
     await _turn_lights(hass, SERVICE_TURN_OFF, [ENTITY_LIGHT_1])
     await go_to(hass, freezer, 13)
@@ -450,8 +454,7 @@ async def test_removing_the_profile_removes_its_timelines(hass, freezer, hass_st
     switch = await setup_timeline(hass, freezer)
     entry_id = switch._config_entry.entry_id
     assert (
-        entry_id
-        in hass_storage["adaptive_lighting.timeline_points"]["data"]["profiles"]
+        entry_id in hass_storage["adaptive_lighting.timeline_lines"]["data"]["profiles"]
     )
     await hass.config_entries.async_remove(entry_id)
     await hass.async_block_till_done()
@@ -496,7 +499,6 @@ async def test_list_save_and_import(hass, freezer, client):
     assert item["profile"]["timelines"][0]["name"] == "Daily"
     entry_id = item["entry_id"]
     result = (await ws(client, "import", entry_id=entry_id))["result"]
-    assert result["differences"] == []
     imported = result["profile"]
     result = await ws(client, "save", entry_id=entry_id, profile=imported)
     assert result["result"] == imported
@@ -527,10 +529,12 @@ async def test_evaluate(hass, freezer, client):
     result = await evaluate(client, switch, DAY)
     for track in ("brightness", "color"):
         assert [
-            (p["id"], p["minute"], p["start"]) for p in result["points"][track]
+            (p["id"], p["minute"], p["left_out"]) for p in result["points"][track]
         ] == [
-            ("morning", 480, 480),
-            ("noon", 720, 710),
+            ("night", 479, None),
+            ("morning", 480, None),
+            ("noon_starts", 710, None),
+            ("noon", 720, None),
         ]
     (night,) = result["points"]["scenes"]
     assert (night["minute"], night["end"]) == (1260, 1440 + 480)
@@ -565,9 +569,8 @@ async def test_evaluate_says_why_a_point_is_where_it_is(hass, freezer, client):
     a, b, c = (await evaluate(client, switch, day))["points"]["brightness"]
     assert (a["held"], a["minute"]) == ("earliest", 21 * 60)
     assert a["natural"] < 19 * 60
-    assert b["held"] == "order"
-    assert b["natural"] == 20 * 60 + 30
-    assert b["minute"] >= a["minute"]
+    assert a["left_out"] == "b"  # Which comes first.
+    assert (b["held"], b["left_out"], b["minute"]) == (None, None, 20 * 60 + 30)
     assert (c["held"], c["minute"]) == (None, 21 * 60 + 30)
 
 
